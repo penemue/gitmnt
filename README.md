@@ -1,4 +1,4 @@
-# <img src="docs/logo.svg" align="left" width="90" alt=""> git<i>mnt</i><br>[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT) [![Pure Rust](https://img.shields.io/badge/100%25-rust-orange.svg)](https://www.rust-lang.org)
+# <img src="docs/logo.svg" align="left" width="90" alt=""> git<i>mnt</i><br>[![CI](https://github.com/penemue/gitmnt/actions/workflows/ci.yml/badge.svg)](https://github.com/penemue/gitmnt/actions/workflows/ci.yml) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT) [![Pure Rust](https://img.shields.io/badge/100%25-rust-orange.svg)](https://www.rust-lang.org)
 
 <hr>
 

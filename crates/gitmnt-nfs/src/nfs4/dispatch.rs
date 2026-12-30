@@ -1896,15 +1896,9 @@ mod unit_tests {
             limit: usize,
         ) -> Result<Vec<DirEntry>, VfsError> {
             let after = if self.ignore_after { None } else { after };
-            self.inner
-                .readdir(dir, after, limit.min(self.page_size))
+            self.inner.readdir(dir, after, limit.min(self.page_size))
         }
-        fn read(
-            &self,
-            node: NodeId,
-            offset: u64,
-            buf: &mut [u8],
-        ) -> Result<usize, VfsError> {
+        fn read(&self, node: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
             self.inner.read(node, offset, buf)
         }
         fn readlink(&self, node: NodeId) -> Result<String, VfsError> {
@@ -2067,7 +2061,10 @@ mod unit_tests {
     fn mixed_supported_and_unsupported_bitmap() -> Vec<u32> {
         // Bit 1 (type), bit 4 (size), bit 33 (mode: word 1 bit 1) are supported;
         // bit 12 (ACL: word 0 bit 12) and bit 62 (word 1 bit 30) are unsupported.
-        vec![(1 << 1) | (1 << 4) | (1 << 12), (1 << (33 - 32)) | (1 << (62 - 32))]
+        vec![
+            (1 << 1) | (1 << 4) | (1 << 12),
+            (1 << (33 - 32)) | (1 << (62 - 32)),
+        ]
     }
 
     fn expected_subset_bitmap() -> Vec<u32> {

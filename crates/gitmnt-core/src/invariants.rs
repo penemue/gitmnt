@@ -486,7 +486,10 @@ impl<V: Vfs + ?Sized> Checker<'_, V> {
         if self.seen.len() > self.max_nodes {
             return Err(fail(
                 path,
-                format!("more than {} nodes reached; the tree looks runaway", self.max_nodes),
+                format!(
+                    "more than {} nodes reached; the tree looks runaway",
+                    self.max_nodes
+                ),
             ));
         }
 
@@ -971,7 +974,10 @@ mod tests {
 
     #[test]
     fn parent_correct_implementation_passes() {
-        assert_eq!(check_invariants(&WithParent::new(ParentMode::Correct)), Ok(()));
+        assert_eq!(
+            check_invariants(&WithParent::new(ParentMode::Correct)),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1000,7 +1006,10 @@ mod tests {
     fn parent_of_unknown_returning_not_found_is_rejected() {
         let vfs = WithParent::new(ParentMode::UnknownNotFound);
         let violation = check_invariants(&vfs).expect_err("parent(unknown) must fail");
-        assert!(violation.message.contains("parent(unknown)"), "{violation:?}");
+        assert!(
+            violation.message.contains("parent(unknown)"),
+            "{violation:?}"
+        );
     }
 
     #[test]
@@ -1031,7 +1040,9 @@ mod tests {
             missing: None,
             max_nodes: LIMIT,
         };
-        let violation = checker.run().expect_err("N + 1 nodes must exceed the limit");
+        let violation = checker
+            .run()
+            .expect_err("N + 1 nodes must exceed the limit");
         assert_eq!(violation.path, format!("/f{}", LIMIT - 1));
         assert_eq!(
             violation.message,
