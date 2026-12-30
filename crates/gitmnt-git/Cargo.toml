@@ -1,0 +1,23 @@
+[package]
+name = "gitmnt-git"
+description = "gitmnt git object access"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Exposes the fixture-repository builder for other crates' tests.
+fixture = []
+
+[dependencies]
+# `gix::ThreadSafeRepository` is not `Send` when gix is built without default
+# features: its config cache is not `Sync` unless gix's own `parallel` feature
+# is on, and the filesystem's threads require `Send + Sync`.
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "parallel", "revision"] }
+
+[dev-dependencies]
+gitmnt-git = { path = ".", features = ["fixture"] }
+
+[lints]
+workspace = true

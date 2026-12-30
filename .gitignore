@@ -1,0 +1,8 @@
+/target
+.idea/
+.claude/
+.explyt/
+.tasks/
+.veai/
+*.iml
+.DS_Store

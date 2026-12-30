@@ -1,0 +1,42 @@
+# Конфиг cargo-deny: политика по лицензиям, дубликатам, источникам и уязвимостям.
+# Установка: cargo install cargo-deny
+# Запуск:    cargo deny check          (или по отдельности: cargo deny check licenses)
+
+[graph]
+# Все таргеты. Можно сузить до целевой платформы, чтобы не тянуть лишние зависимости.
+targets = []
+
+[advisories]
+version = 2
+# Зависимость от yanked-версии — ошибка.
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Разрешённые SPDX-идентификаторы. Всё, что не перечислено, — ошибка.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "Zlib",
+    "CC0-1.0",
+]
+# Крейты воркспейса помечены `publish = false` и лицензию наследуют из
+# `[workspace.package]`, поэтому отдельные исключения не нужны.
+
+[bans]
+# Две версии одного крейта в дереве — предупреждение, а не блокировка.
+multiple-versions = "warn"
+# Зависимости с wildcard-версиями ("*") запрещены.
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

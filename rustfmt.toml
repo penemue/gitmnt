@@ -1,0 +1,5 @@
+# Конфиг rustfmt. Применяется командой `cargo fmt --all`, проверяется `cargo fmt --all -- --check`.
+# Используются только стабильные опции: nightly-тулчейн не требуется.
+edition = "2024"
+max_width = 100
+newline_style = "Unix"

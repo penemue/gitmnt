@@ -1,0 +1,13 @@
+[package]
+name = "gitmnt-nfs"
+description = "gitmnt NFSv4.1 server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gitmnt-core = { path = "../gitmnt-core" }
+
+[lints]
+workspace = true

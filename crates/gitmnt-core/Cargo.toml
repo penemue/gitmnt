@@ -1,0 +1,16 @@
+[package]
+name = "gitmnt-core"
+description = "gitmnt core: the Vfs contract, snapshots and caches"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gitmnt-git = { path = "../gitmnt-git" }
+
+[dev-dependencies]
+gitmnt-git = { path = "../gitmnt-git", features = ["fixture"] }
+
+[lints]
+workspace = true
