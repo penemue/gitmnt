@@ -9,6 +9,7 @@ mod attr;
 mod dispatch;
 mod fh;
 mod ops;
+mod readdir;
 mod session;
 
 pub use dispatch::{CompoundGarbage, NfsServer};
