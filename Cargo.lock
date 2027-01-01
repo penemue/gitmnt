@@ -305,6 +305,8 @@ dependencies = [
 name = "gitmnt-core"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "gitmnt-core",
  "gitmnt-git",
 ]
 

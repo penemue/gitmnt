@@ -9,5 +9,8 @@ license.workspace = true
 [dependencies]
 gitmnt-core = { path = "../gitmnt-core" }
 
+[dev-dependencies]
+gitmnt-core = { path = "../gitmnt-core", features = ["test-support"] }
+
 [lints]
 workspace = true

@@ -54,13 +54,15 @@ Measured on macOS 27.3.1 (arm64, release build) against JetBrains [`intellij-com
 cargo run --release -p gitmnt --example bench -- /path/to/intellij-community --rev master
 ```
 
-One server and one snapshot stay behind one live NetFS mount for the whole run. Timings are loopback TCP round trips (not kernel-cached mount reads); RSS covers server plus client harness. Without `--rev`, the snapshot uses the ref namespace and the walk starts at `/`. Walks are unbounded by default; `--max-entries N` caps them and reports `truncated=true`.
+One server and one snapshot stay behind one live NetFS mount for the whole run. Timings are loopback TCP round trips (not kernel-cached mount reads). RSS is the resident set size: the physical memory the process currently occupies, here the server plus the client harness. Without `--rev`, the snapshot uses the ref namespace and the walk starts at `/`. Walks are unbounded by default; `--max-entries N` caps them and reports `truncated=true`.
 
 | Metric | Measured (1 run) |
 |---|---|
-| Snapshot `open_rev` | 2,486.2 ms |
-| NetFS mount (user-space, loopback) | 91.96 ms |
-| Walk of 374,316 entries (first / second pass) | 51,282.9 / 48,402.0 ms |
-| `stat` latency (p50 / p95 / p99) | 0.058 / 0.075 / 0.121 ms |
-| `READ` latency (p50 / p95 / p99) | 0.071 / 0.145 / 1.083 ms |
-| RSS after open / after mount / after walks | 720.69 / 721.75 / 719.97 MiB |
+| Snapshot `open_rev` | 2,751.3 ms |
+| NetFS mount (user-space, loopback) | 64.84 ms |
+| Walk of 374,316 entries (first / second pass) | 50,325.0 / 49,248.1 ms |
+| `stat` latency (p50 / p95 / p99) | 0.058 / 0.075 / 0.125 ms |
+| `READ` latency (p50 / p95 / p99) | 0.066 / 0.140 / 1.000 ms |
+| RSS after open / after mount / after walks | 646.45 / 647.50 / 714.23–724.92 MiB |
+
+`Snapshot open_rev` is page-cache-sensitive: the first open in a fresh process takes ~2.6–2.8 s, while a warm repeat takes ~0.7–0.9 s; RSS after open is the same (~646–649 MiB).

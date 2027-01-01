@@ -6,10 +6,16 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Exposes the in-memory VFS and other test doubles for other crates' tests.
+test-support = []
+
 [dependencies]
+arc-swap = "1.9"
 gitmnt-git = { path = "../gitmnt-git" }
 
 [dev-dependencies]
+gitmnt-core = { path = ".", features = ["test-support"] }
 gitmnt-git = { path = "../gitmnt-git", features = ["fixture"] }
 
 [lints]

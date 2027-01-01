@@ -18,6 +18,8 @@ use std::fmt;
 
 pub mod invariants;
 pub mod snapshot;
+
+#[cfg(feature = "test-support")]
 pub mod testing;
 
 pub use snapshot::Snapshot;
@@ -25,9 +27,9 @@ pub use snapshot::Snapshot;
 /// Identifier of a node within a snapshot.
 ///
 /// [`ROOT`] is always the root; identifiers are unique within a snapshot and
-/// never reused for a different object. [`u64::MAX`] is reserved: it is never
-/// handed out, so a transport or a checker can use it as a guaranteed-unknown
-/// identifier.
+/// never reused for a different object, within or across generations.
+/// [`u64::MAX`] is reserved: it is never handed out, so a transport or a
+/// checker can use it as a guaranteed-unknown identifier.
 pub type NodeId = u64;
 
 /// Identifier of the root directory.
@@ -163,12 +165,10 @@ impl std::error::Error for Error {}
 
 /// The filesystem contract: everything a transport needs, nothing it does not.
 ///
-/// All methods take `&self`: the content of a node never changes, so an
-/// implementation synchronises only its own lookup tables — a table lock is
-/// not held across a read of git objects. The one operation that does
-/// serialise on a lock of its own is building the subtree of a `/rev/<sha>`
-/// path the first time it is resolved; everything else reads concurrently.
-/// Errors are the single [`Error`] type; transports translate them.
+/// All methods take `&self`: the content of a node never changes within its
+/// generation, and node-table reads are lock-free and never hold a lock
+/// across a read of git objects. Errors are the single [`Error`] type;
+/// transports translate them.
 ///
 /// # Errors common to every method
 ///
@@ -202,7 +202,8 @@ pub trait Vfs: Send + Sync {
     ///
     /// `dir` must be a directory: a regular file fails with
     /// [`Error::NotDir`], and so does a symbolic link, which is never
-    /// traversed implicitly.
+    /// traversed implicitly. On success, the returned `NodeId` resolves via
+    /// `getattr` on this same [`Vfs`] instance.
     fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, Error>;
 
     /// Attributes of `node`.
@@ -245,6 +246,18 @@ pub trait Vfs: Send + Sync {
 
     /// Filesystem statistics for `statfs(2)`.
     fn statfs(&self) -> StatFs;
+
+    /// Listing version of a directory, used by transports for readdir cookie
+    /// verifiers.
+    ///
+    /// The default implementation returns `None` so existing `Vfs`
+    /// implementations need not implement it; transports then fall back to a
+    /// server-wide cookie verifier. When a directory's version is returned,
+    /// it equals [`Attr::change`] derived from the same version and changes
+    /// exactly when the directory's child set or a child's version changes.
+    fn dir_version(&self, _dir: NodeId) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -284,6 +297,7 @@ mod tests {
         }
         assert_eq!(DefaultParentVfs.parent(ROOT), Err(Error::NotSupported));
         assert_eq!(DefaultParentVfs.parent(42), Err(Error::NotSupported));
+        assert_eq!(DefaultParentVfs.dir_version(ROOT), None);
     }
 
     #[test]

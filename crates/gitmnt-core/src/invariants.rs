@@ -782,6 +782,222 @@ impl<V: Vfs + ?Sized> Checker<'_, V> {
     }
 }
 
+/// Check invariants that relate an ordered pair of snapshot generations.
+///
+/// Given `prev` and `next` as `Vfs` views of an earlier and a later generation
+/// of the same filesystem, checks that:
+/// * a `NodeId` listed in `prev` never answers [`Error::Stale`] in `next` —
+///   while the caller keeps `prev` alive, old handles must keep resolving in
+///   `next`, even after the node stopped being reachable from `next`'s root;
+/// * `NodeId`s are never reused for a different path or kind across
+///   generations, and a non-directory `NodeId` never changes its attributes
+///   (so its content and `change` never change behind a handle), even when
+///   queried in `next` after the node stopped being reachable from `next`'s
+///   root;
+/// * a directory's `change` attribute (and its `dir_version` when exposed)
+///   changes **if and only if** its child set or a child's version changes,
+///   including synthetic namespace directories across a generation swap.
+///
+/// Returns the first violation found.
+pub fn check_generation_invariants<P: Vfs + ?Sized, N: Vfs + ?Sized>(
+    prev: &P,
+    next: &N,
+) -> Result<(), Violation> {
+    let prev_root = prev.root();
+    let next_root = next.root();
+    if prev_root != next_root {
+        return Err(Violation {
+            path: "/".to_owned(),
+            message: format!("root changed across generations: {prev_root} -> {next_root}"),
+        });
+    }
+
+    let prev_nodes = collect_generation(prev)?;
+    let next_nodes = collect_generation(next)?;
+
+    for (id, prev_entry) in &prev_nodes {
+        let next_entry = match next_nodes.get(id) {
+            Some(entry) => entry.clone(),
+            None => match read_generation_node(next, *id, &prev_entry.path) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    return Err(fail(
+                        &prev_entry.path,
+                        format!(
+                            "NodeId {id} listed in an earlier generation answers Stale in a later generation"
+                        ),
+                    ));
+                }
+                Err(v) => return Err(v),
+            },
+        };
+        check_node_transition(prev_entry, &next_entry, prev_entry.path.clone(), *id)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct GenerationNode {
+    path: String,
+    attr: Attr,
+    version: Option<u64>,
+    child_links: Vec<(String, NodeId, u64)>,
+}
+
+impl GenerationNode {
+    fn child_versions(&self) -> Vec<(String, u64)> {
+        let mut pairs: Vec<(String, u64)> = self
+            .child_links
+            .iter()
+            .map(|(name, _, v)| (name.clone(), *v))
+            .collect();
+        pairs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        pairs
+    }
+}
+
+fn child_listing_version<V: Vfs + ?Sized>(vfs: &V, id: NodeId, change: u64) -> u64 {
+    vfs.dir_version(id).unwrap_or(change)
+}
+
+fn read_generation_node<V: Vfs + ?Sized>(
+    vfs: &V,
+    id: NodeId,
+    path: &str,
+) -> Result<Option<GenerationNode>, Violation> {
+    let attr = match vfs.getattr(id) {
+        Ok(attr) => attr,
+        Err(Error::Stale) => return Ok(None),
+        Err(e) => {
+            return Err(fail(
+                path,
+                format!("getattr of an earlier-generation node failed: {e}"),
+            ));
+        }
+    };
+    let version = vfs.dir_version(id);
+    let mut child_links = Vec::new();
+    if attr.kind == NodeKind::Dir {
+        let entries = vfs.readdir(id, None, usize::MAX).map_err(|e| {
+            fail(
+                path,
+                format!("readdir of an earlier-generation directory failed: {e}"),
+            )
+        })?;
+        for entry in &entries {
+            let v = child_listing_version(vfs, entry.id, entry.attr.change);
+            child_links.push((entry.name.clone(), entry.id, v));
+        }
+    }
+    Ok(Some(GenerationNode {
+        path: path.to_owned(),
+        attr,
+        version,
+        child_links,
+    }))
+}
+
+fn collect_generation<V: Vfs + ?Sized>(
+    vfs: &V,
+) -> Result<BTreeMap<NodeId, GenerationNode>, Violation> {
+    let root = vfs.root();
+    let mut nodes = BTreeMap::new();
+    let mut stack = vec![(root, "/".to_owned(), 0usize)];
+    while let Some((id, path, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err(fail(&path, "generation traversal depth exceeded"));
+        }
+        let Some(node) = read_generation_node(vfs, id, &path)? else {
+            return Err(fail(&path, "listed node is Stale in its own generation"));
+        };
+        for (name, child_id, _) in &node.child_links {
+            stack.push((*child_id, join(&path, name), depth + 1));
+        }
+        nodes.insert(id, node);
+        if nodes.len() > MAX_NODES {
+            return Err(fail(&path, "generation has too many nodes"));
+        }
+    }
+    Ok(nodes)
+}
+
+fn check_node_transition(
+    prev: &GenerationNode,
+    next: &GenerationNode,
+    path: String,
+    id: NodeId,
+) -> Result<(), Violation> {
+    if prev.path != next.path {
+        return Err(fail(
+            &path,
+            format!(
+                "NodeId {id} reused across generations for paths {} and {}",
+                prev.path, next.path
+            ),
+        ));
+    }
+    if prev.attr.kind != next.attr.kind {
+        return Err(fail(
+            &path,
+            format!("NodeId {id} changed kind across generations"),
+        ));
+    }
+
+    if prev.attr.kind != NodeKind::Dir {
+        if prev.attr != next.attr {
+            return Err(fail(
+                &path,
+                format!("NodeId {id} reused for different content across generations"),
+            ));
+        }
+        return Ok(());
+    }
+
+    let stable_prev = (
+        prev.attr.size,
+        prev.attr.mode,
+        prev.attr.uid,
+        prev.attr.gid,
+        prev.attr.mtime,
+    );
+    let stable_next = (
+        next.attr.size,
+        next.attr.mode,
+        next.attr.uid,
+        next.attr.gid,
+        next.attr.mtime,
+    );
+    if stable_prev != stable_next {
+        return Err(fail(
+            &path,
+            format!("directory NodeId {id} changed non-version attributes across generations"),
+        ));
+    }
+
+    let change_changed = prev.attr.change != next.attr.change;
+    let children_changed = prev.child_versions() != next.child_versions();
+    if change_changed != children_changed {
+        return Err(fail(
+            &path,
+            if change_changed {
+                "directory change attribute changed although its child set and child versions did not"
+            } else {
+                "directory change attribute did not change although its child set or a child's version changed"
+            },
+        ));
+    }
+
+    if let (Some(prev_v), Some(next_v)) = (prev.version, next.version)
+        && (prev_v != next_v) != change_changed
+    {
+        return Err(fail(
+            &path,
+            format!("dir_version of directory NodeId {id} disagrees with its change attribute"),
+        ));
+    }
+    Ok(())
+}
+
 fn fail(path: &str, message: impl Into<String>) -> Violation {
     Violation {
         path: path.to_owned(),

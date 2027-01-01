@@ -332,6 +332,13 @@ impl NfsServer {
         v
     }
 
+    fn cookieverf_for(&self, node: NodeId) -> [u8; 8] {
+        match self.vfs.dir_version(node) {
+            Some(version) => version.to_be_bytes(),
+            None => self.cookieverf(),
+        }
+    }
+
     /// Executes a `COMPOUND4args` XDR payload.
     ///
     /// Returns `Ok(COMPOUND4res bytes)` on normal execution (including when
@@ -955,7 +962,7 @@ impl NfsServer {
             return OpOutcome::fail(OP_READDIR, NFS4ERR_BAD_COOKIE);
         }
         // RFC 5661 §18.23.3: non-zero cookie must carry matching cookieverf.
-        let expected_verf = self.cookieverf();
+        let expected_verf = self.cookieverf_for(node);
         if args.cookie != 0 && args.cookieverf != expected_verf {
             return OpOutcome::fail(OP_READDIR, NFS4ERR_NOT_SAME);
         }
@@ -2133,5 +2140,108 @@ mod unit_tests {
         assert!(dec.bool().unwrap(), "eof");
         assert!(dec.finish().is_ok());
         assert!(seen >= 1, "expected at least one directory entry");
+    }
+
+    struct VersionedDirVfs {
+        inner: gitmnt_core::testing::MemVfs,
+        version: std::sync::atomic::AtomicU64,
+    }
+
+    impl Vfs for VersionedDirVfs {
+        fn root(&self) -> NodeId {
+            self.inner.root()
+        }
+        fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, VfsError> {
+            self.inner.lookup(dir, name)
+        }
+        fn getattr(&self, node: NodeId) -> Result<gitmnt_core::Attr, VfsError> {
+            self.inner.getattr(node)
+        }
+        fn readdir(
+            &self,
+            dir: NodeId,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<DirEntry>, VfsError> {
+            self.inner.readdir(dir, after, limit)
+        }
+        fn read(&self, node: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+            self.inner.read(node, offset, buf)
+        }
+        fn readlink(&self, node: NodeId) -> Result<String, VfsError> {
+            self.inner.readlink(node)
+        }
+        fn statfs(&self) -> StatFs {
+            self.inner.statfs()
+        }
+        fn dir_version(&self, _dir: NodeId) -> Option<u64> {
+            Some(self.version.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    fn readdir_req_body(cookie: u64, verf: &[u8; 8]) -> Vec<u8> {
+        let mut op = Encoder::new();
+        op.u32(OP_READDIR);
+        op.u64(cookie);
+        op.fixed(verf);
+        op.u32(4096);
+        op.u32(65_536);
+        op.array_len(0);
+        op.into_bytes()
+    }
+
+    fn run_readdir(server: &NfsServer, cookie: u64, verf: &[u8; 8]) -> (u32, [u8; 8]) {
+        let args = compound_putfh_root_then(server.epoch, &readdir_req_body(cookie, verf));
+        let reply = server.handle_compound(&args).unwrap();
+        let mut dec = Decoder::new(&reply);
+        let compound_status = dec.u32().unwrap();
+        assert!(compound_status == NFS4_OK || compound_status == NFS4ERR_NOT_SAME);
+        assert!(dec.bytes().unwrap().is_empty());
+        assert_eq!(dec.array_len(16).unwrap(), 2);
+        assert_eq!(dec.u32().unwrap(), OP_PUTFH);
+        assert_eq!(dec.u32().unwrap(), NFS4_OK);
+        assert_eq!(dec.u32().unwrap(), OP_READDIR);
+        let status = dec.u32().unwrap();
+        let mut returned = [0u8; 8];
+        if status == NFS4_OK {
+            returned.copy_from_slice(dec.fixed(8).unwrap());
+        }
+        (status, returned)
+    }
+
+    #[test]
+    fn readdir_cookieverf_follows_dir_version_and_falls_back_to_epoch() {
+        let mut inner = gitmnt_core::testing::MemVfs::new();
+        for i in 0..10 {
+            inner.file(gitmnt_core::ROOT, &format!("f{i}"), b"x");
+        }
+        let vfs = Arc::new(VersionedDirVfs {
+            inner,
+            version: std::sync::atomic::AtomicU64::new(0x1122_3344_5566_7788),
+        });
+        let server = NfsServer::with_epoch(vfs.clone(), 42);
+
+        let (st, verf1) = run_readdir(&server, 0, &[0u8; 8]);
+        assert_eq!(st, NFS4_OK);
+        assert_eq!(verf1, 0x1122_3344_5566_7788u64.to_be_bytes());
+
+        let (st, _) = run_readdir(&server, 3, &verf1);
+        assert_eq!(st, NFS4_OK);
+
+        vfs.version
+            .store(0x9999_8888_7777_6666, std::sync::atomic::Ordering::Relaxed);
+        let (st, _) = run_readdir(&server, 3, &verf1);
+        assert_eq!(st, NFS4ERR_NOT_SAME);
+
+        let (st, verf2) = run_readdir(&server, 0, &[0u8; 8]);
+        assert_eq!(st, NFS4_OK);
+        assert_eq!(verf2, 0x9999_8888_7777_6666u64.to_be_bytes());
+        assert_ne!(verf1, verf2);
+
+        let fallback = NfsServer::with_epoch(Arc::new(gitmnt_core::testing::MemVfs::new()), 42);
+        assert_eq!(
+            fallback.cookieverf_for(gitmnt_core::ROOT),
+            fallback.cookieverf()
+        );
     }
 }

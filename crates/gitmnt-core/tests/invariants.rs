@@ -369,3 +369,178 @@ fn violation_display_includes_path_and_message() {
     };
     assert_eq!(v.to_string(), "/src: boom");
 }
+
+struct GenNode {
+    attr: Attr,
+    dir_version: Option<u64>,
+    children: Vec<(String, NodeId)>,
+}
+
+struct GenTree {
+    nodes: std::collections::BTreeMap<NodeId, GenNode>,
+}
+
+impl GenTree {
+    fn from_nodes(nodes: Vec<(NodeId, GenNode)>) -> Self {
+        Self {
+            nodes: nodes.into_iter().collect(),
+        }
+    }
+
+    fn file_node(change: u64) -> GenNode {
+        GenNode {
+            attr: Attr {
+                kind: NodeKind::File,
+                size: 4,
+                mode: 0o100644,
+                nlink: 1,
+                uid: 1,
+                gid: 1,
+                mtime: gitmnt_core::Timestamp { secs: 10, nanos: 0 },
+                change,
+            },
+            dir_version: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn dir_node(version: u64, children: Vec<(&str, NodeId)>) -> GenNode {
+        GenNode {
+            attr: Attr {
+                kind: NodeKind::Dir,
+                size: 4096,
+                mode: 0o40755,
+                nlink: 2,
+                uid: 1,
+                gid: 1,
+                mtime: gitmnt_core::Timestamp { secs: 10, nanos: 0 },
+                change: version,
+            },
+            dir_version: Some(version),
+            children: children
+                .into_iter()
+                .map(|(name, child)| (name.to_owned(), child))
+                .collect(),
+        }
+    }
+}
+
+impl Vfs for GenTree {
+    fn root(&self) -> NodeId {
+        gitmnt_core::ROOT
+    }
+    fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, Error> {
+        self.readdir(dir, None, usize::MAX)?
+            .into_iter()
+            .find(|e| e.name == name)
+            .map(|e| e.id)
+            .ok_or(Error::NotFound)
+    }
+    fn getattr(&self, node: NodeId) -> Result<Attr, Error> {
+        self.nodes.get(&node).map(|n| n.attr).ok_or(Error::Stale)
+    }
+    fn readdir(
+        &self,
+        dir: NodeId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, Error> {
+        let node = self.nodes.get(&dir).ok_or(Error::Stale)?;
+        if node.attr.kind != NodeKind::Dir {
+            return Err(Error::NotDir);
+        }
+        Ok(node
+            .children
+            .iter()
+            .filter(|(name, _)| after.is_none_or(|a| name.as_str() > a))
+            .take(limit)
+            .map(|(name, id)| DirEntry {
+                name: name.clone(),
+                id: *id,
+                attr: self.nodes[id].attr,
+            })
+            .collect())
+    }
+    fn read(&self, _: NodeId, _: u64, _: &mut [u8]) -> Result<usize, Error> {
+        Err(Error::NotSupported)
+    }
+    fn readlink(&self, _: NodeId) -> Result<String, Error> {
+        Err(Error::NotSupported)
+    }
+    fn statfs(&self) -> StatFs {
+        StatFs {
+            block_size: 4096,
+            total_bytes: 4096,
+            free_bytes: 4096,
+            total_files: self.nodes.len() as u64,
+            free_files: 0,
+            name_max: gitmnt_core::NAME_MAX as u32,
+            fsid: 1,
+        }
+    }
+    fn dir_version(&self, dir: NodeId) -> Option<u64> {
+        self.nodes.get(&dir)?.dir_version
+    }
+}
+
+fn generation_pair() -> (GenTree, GenTree) {
+    let prev = GenTree::from_nodes(vec![
+        (0, GenTree::dir_node(201, vec![("sub", 1)])),
+        (1, GenTree::dir_node(101, vec![("a", 2)])),
+        (2, GenTree::file_node(22)),
+    ]);
+    let next = GenTree::from_nodes(vec![
+        (0, GenTree::dir_node(202, vec![("sub", 1)])),
+        (1, GenTree::dir_node(102, vec![("a", 3)])),
+        (2, GenTree::file_node(22)),
+        (3, GenTree::file_node(23)),
+    ]);
+    (prev, next)
+}
+
+#[test]
+fn generation_checker_accepts_coherent_swap_and_old_handles() {
+    let (prev, next) = generation_pair();
+    assert_eq!(
+        gitmnt_core::invariants::check_generation_invariants(&prev, &next),
+        Ok(())
+    );
+    assert_eq!(next.getattr(2).unwrap().change, 22);
+}
+
+#[test]
+fn generation_checker_rejects_stale_node_from_previous_generation() {
+    let prev = generation_pair().0;
+    // Coherent removal of child 2 (both directory versions updated), except
+    // that NodeId 2 is forgotten altogether and answers Stale in next.
+    let next = GenTree::from_nodes(vec![
+        (0, GenTree::dir_node(203, vec![("sub", 1)])),
+        (1, GenTree::dir_node(104, vec![])),
+    ]);
+    let violation = gitmnt_core::invariants::check_generation_invariants(&prev, &next)
+        .expect_err("a node from prev answering Stale in next must be rejected");
+    assert_eq!(violation.path, "/sub/a");
+    assert!(
+        violation.message.contains("Stale"),
+        "unexpected message: {violation}"
+    );
+}
+
+#[test]
+fn generation_checker_rejects_node_id_reuse_and_missing_dir_change() {
+    let prev = generation_pair().0;
+    let bad_id = GenTree::from_nodes(vec![
+        (0, GenTree::dir_node(202, vec![("sub", 1)])),
+        (1, GenTree::dir_node(102, vec![("a", 2)])),
+        (2, GenTree::file_node(23)),
+    ]);
+    assert!(gitmnt_core::invariants::check_generation_invariants(&prev, &bad_id).is_err());
+
+    let bad_change = GenTree::from_nodes(vec![
+        (0, GenTree::dir_node(201, vec![("sub", 1)])),
+        (1, GenTree::dir_node(101, vec![("a", 3)])),
+        (2, GenTree::file_node(22)),
+        (3, GenTree::file_node(23)),
+    ]);
+    assert!(gitmnt_core::invariants::check_generation_invariants(&prev, &bad_change).is_err());
+}

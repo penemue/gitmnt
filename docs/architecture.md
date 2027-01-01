@@ -59,7 +59,7 @@ Limitations to know about:
 |---|---|---|
 | D1 | Own NFSv4.1 server mounted via NetFS, not FUSE | Mounts as the user through the system NetFS (`NetAuthSysAgent` and non-setuid `mount_nfs`): no kext, no package install, no root. NFSv4.1 needs one TCP port (no portmapper/mountd) and `SEQUENCE` sessions for retransmit handling. Avoids TCC driver approval, though reading the mount still needs the "Network Volumes" grant |
 | D2 | Rust + `gix` | Safe byte/path handling and a single self-contained binary (dynamically linked to system frameworks such as NetFS and libSystem, not a statically linked binary). `gix` gives in-process object access without spawning `git` |
-| D3 | Read-only snapshot | The ref-to-commit mapping and every created node's content are fixed → no cache invalidation on data change; filesystem mutations are refused by the transport (`NFS4ERR_ROFS`) |
+| D3 | Read-only snapshot, versioned generations | A snapshot is immutable within a generation, generations are ordered, and node ids are never reused for different content (data-model rule, §7). Within a generation nothing changes → no cache invalidation on data change; filesystem mutations are refused by the transport (`NFS4ERR_ROFS`) |
 | D4 | `.git` is not exposed | This is a tree viewer, not a working copy. `Snapshot` filters the name `.git` explicitly at every depth, so even a tree that contains a `.git` entry does not show it (`.gitignore` and `.github` are untouched) |
 | D5 | Core, transport and platform are separate | `gitmnt-core` knows nothing about NFS; `gitmnt-nfs` knows nothing about git refs/oids; OS mounting lives in `gitmnt-mount`. The core crate itself only has a small `#[cfg(unix)]` metadata helper for repo-owner `uid`/`gid` with a non-Unix fallback |
 | D6 | Dependencies point downwards only | The dependency graph is a DAG (§4); a transport change does not touch `gitmnt-core`, and a new transport is a new crate over `Vfs` |
@@ -104,7 +104,7 @@ Cargo.toml                  workspace (lints: unsafe_code = "deny", clippy all)
 crates/gitmnt/              bin: CLI (cli.rs), lifecycle (run.rs), wiring of server + mount
 crates/gitmnt-mount/        macOS: NetFSMountURLSync + diskutil unmount; non-macOS stubs
 crates/gitmnt-nfs/          NFSv4.1 server: XDR, RPC, COMPOUND, sessions, TCP loopback
-crates/gitmnt-core/         Vfs contract + Snapshot + caches + invariants + testing::MemVfs
+crates/gitmnt-core/         Vfs contract + Snapshot + caches + invariants; "test-support" feature exposes testing::MemVfs for tests
 crates/gitmnt-git/          repository access (gix); "fixture" feature for tests only
 docs/architecture.md        this document
 ```
@@ -115,7 +115,8 @@ docs/architecture.md        this document
 - `gitmnt-nfs` and `gitmnt-core` library code is cross-platform. Their tests are
   **Unix-only**: fixture tests enable the `gitmnt-git/fixture` feature, whose
   test-repository builder uses `#[cfg(unix)]` APIs and a
-  `#[cfg(not(unix))] compile_error!`.
+  `#[cfg(not(unix))] compile_error!`. The `testing::MemVfs` test double lives
+  behind the `gitmnt-core/test-support` feature, enabled via dev-dependencies.
 
 ## 6. The Vfs contract
 
@@ -150,26 +151,37 @@ Methods of `pub trait Vfs: Send + Sync` (all take `&self`):
 | Method | Contract |
 |---|---|
 | `root() -> NodeId` | Always `ROOT` (`0`) |
-| `parent(node) -> Result<NodeId, Error>` | Default body returns `Err(NotSupported)`. `Snapshot` uses its `parents` table: parent of `ROOT` → `NotFound`, unknown `node` → `Stale` |
+| `parent(node) -> Result<NodeId, Error>` | Default body returns `Err(NotSupported)`. `Snapshot` reads the inline `parent` field: parent of `ROOT` → `NotFound`, unknown `node` → `Stale` |
 | `lookup(dir, name) -> Result<NodeId, Error>` | One component only: `""`, `.`, `..` or a name containing `/` → `NotFound`; name longer than `NAME_MAX` bytes → `NameTooLong`; non-directory `dir` (file or symlink — symlinks are never traversed implicitly) → `NotDir`; unknown `dir` → `Stale` |
 | `getattr(node) -> Result<Attr, Error>` | Attributes of `node`; unknown `node` → `Stale` |
 | `readdir(dir, after: Option<&str>, limit: usize) -> Result<Vec<DirEntry>, Error>` | Names sorted by bytes ascending, no duplicates. With `after = Some(a)` only entries with `name > a` (bytewise) are returned; `after` need not exist or fit `NAME_MAX` and is never an error. At most `limit` entries; `limit == 0` → `Ok([])`; any `usize` (including `usize::MAX`) is valid without preallocating `limit` slots. Non-dir `dir` → `NotDir` |
 | `read(node, offset, buf: &mut [u8]) -> Result<usize, Error>` | Regular files only: dir → `IsDir`, symlink → `NotSupported`. Empty `buf` → `Ok(0)`. For readable files, before EOF fills `min(buf.len(), size - offset)` bytes (`0` never returned before EOF with non-empty `buf`); `offset >= size` → `Ok(0)`. In `Snapshot`, a blob over `MAX_BLOB_BYTES` (64 MiB) fails with `NotSupported` before offset bounds are checked (empty `buf` excepted). Unreadable/missing object → `Io` |
 | `readlink(node) -> Result<String, Error>` | Symlink target (non-empty, UTF-8, byte length equals `Attr::size`); file/dir → `NotSymlink`; unknown `node` → `Stale` |
 | `statfs() -> StatFs` | Never fails; `block_size != 0`, `name_max == NAME_MAX` |
+| `dir_version(dir) -> Option<u64>` | Default body returns `None` so existing `Vfs` implementations need not implement it. `Snapshot` returns `Some(node.version)` for directories and `None` for non-directories or unknown `dir` |
 
 Cross-cutting rules:
 
 - Unknown `NodeId`s — including `u64::MAX` and ids never handed out by this
-  filesystem — return `Error::Stale` in every method that takes a `NodeId`.
-- `NodeId`s are unique within one snapshot and never reused for another node
-  there. Because `Snapshot` derives them from path hashes without a
-  per-snapshot salt, two different snapshots may assign the same number to the
-  same path — do not pass a `NodeId` between snapshots expecting `Stale`.
-- Locking: `Snapshot` synchronises its lookup tables only for table access; a
-  normal `lookup`/`read` does not hold a table lock across reading git objects.
-  Exception: building a `/rev/<sha>` subtree for the first time serialises on
-  the dedicated `rev` mutex while reading that tree from git.
+  filesystem — return `Error::Stale` in every method that takes a `NodeId`. An
+  earlier materialised `NodeId` also returns `Stale` once its generation and
+  every materialised parent holding it are gone; its `NodeId` is still never
+  reused.
+- `NodeId`s are unique within one snapshot and never reused for different
+  content, within or across generations. `Snapshot` allocates them from one
+  monotonic counter shared by all generations of that snapshot, so the same
+  build order assigns the same numbers in two identical snapshots, but
+  cross-generation node identities are never recycled. Do not pass a `NodeId`
+  between snapshots expecting `Stale`.
+- Locking: `Snapshot` node-table reads are **lock-free** — readers load the
+  current generation (`ArcSwap`) and search its immutable `HashMap` overlays,
+  or load an `ArcSwapOption` slot in the materialised-node slab cache. No lock or mutex is
+  held across an object-database read, including first-time `/rev/<sha>`
+  resolution (`commit`, tree templates and symlink checks are read before any
+  short cache-map lock is taken). Each `Snapshot` `Vfs` method loads the current
+  generation once and resolves all of its node lookups against that pinned
+  generation, so a single call (for example `readdir`) never mixes two
+  generations.
 
 Checker (`gitmnt_core::invariants`): `check_invariants` and `check_invariants_at`
 verify root identity, `Stale` on unknown ids, name-limit/error-code rules,
@@ -178,43 +190,107 @@ verify root identity, `Stale` on unknown ids, name-limit/error-code rules,
 (`NotFound`) and `parent(unknown)` (`Stale`) when `parent` is supported,
 NodeId↔path bijection within one walk, `mode`/`nlink`/`nanos` rules and
 `read`/`readlink` behaviour (full file contents compared up to `FULL_READ_LIMIT`
-= 64 KiB). The checker does **not** check the `change` formula, `NodeId`
-determinism or lock hold times, and plain `check_invariants` does not descend
-into `/rev/<sha>` (pass such a node explicitly to `check_invariants_at`). Both
+= 64 KiB). Cross-generation rules are checked separately by
+`check_generation_invariants(prev, next)` (§7): no `NodeId` listed in `prev`
+answering `Stale` in `next`, no `NodeId` reuse across path/kind, unchanged file
+attributes behind an unchanged `NodeId` (including old handles), and directory
+`change`/`dir_version` changing iff the child set or a child's version changes.
+The checkers do **not** check lock hold times,
+and plain `check_invariants` does not descend into `/rev/<sha>` (pass such a
+node explicitly to `check_invariants_at`). Both
 `Snapshot` and `testing::MemVfs` are tested against it; NFS test mocks are not.
 
 ## 7. Data model
 
 **Snapshot pinning**:
 
-- `Snapshot::open` (default mode) reads refs once and builds git trees for every
-  pinned ref commit at start. Moving, creating or deleting refs afterwards does
-  not change `/heads`, `/tags` or `/remotes`. Only commit OIDs and committer
-  times are needed to pin; trees and nodes are expanded once into node tables.
-- `Snapshot::open_rev` (`--rev`) makes the pinned commit's tree the filesystem
-  root (`ROOT`); the `/heads`, `/tags`, `/remotes` and `/rev` directories do not
-  exist at all.
+- `Snapshot::open` (default mode) reads refs once, builds one shared
+  `Arc<TreeTemplate>` per unique git `tree_oid`, and creates thin nodes for the
+  synthetic namespace and for each ref tree's root. Moving, creating or deleting
+  refs afterwards does not change `/heads`, `/tags` or `/remotes`.
+- `Snapshot::open_rev` (`--rev`) makes the pinned commit's tree template the
+  filesystem root (`ROOT`); the `/heads`, `/tags`, `/remotes` and `/rev`
+  directories do not exist at all.
+- Thin nodes inside a git tree template are materialised from the already
+  in-memory template on first `lookup`/`readdir` of their parent directory and
+  recorded in the lock-free node slab cache and in the parent's `TreeChildren`;
+  materialisation performs no git object-database reads. Once materialised, a
+  node's attributes and content never change. Lazy *directory loading* from git
+  (deferring template/tree reads to first access) is deliberately **not** part
+  of this model (#1).
 - `/rev/<sha>` in default mode is resolved **lazily** on first `lookup` and
-  cached in `rev_roots`; its nodes and parent links are then added to the node
-  table and stay there. Existing node contents and attributes never change, but
-  the set of nodes grows lazily and `statfs().total_files` reflects it.
+  cached in `rev_roots`; its root node is a snapshot-global node kept in the
+  slab cache and held alive by `rev_roots` (so never reaped), rather than a
+  generation `delta` entry. Consequently `lookup` returns a `NodeId` that
+  resolves via `getattr` on the same `Vfs` — including a `Vfs` view pinned to
+  an older generation — and resolving `/rev` does not publish a generation.
 - Snapshot immutability assumes git objects remain readable. An external
   `git gc`/prune after start can remove an object: reading an uncached blob
   whose object is gone fails with `Error::Io`, and `lookup` of an `/rev/<sha>`
   whose commit is gone fails with `Error::NotFound` (failed `/rev` lookups are
   not cached).
 
-**NodeId allocation** (`Snapshot`):
+**Data-model rule** (normative):
 
-- Allocated per path via FNV-1a-64 of the path bytes. `ROOT` and `u64::MAX` are
-  never produced by `alloc`; collisions with already reserved/allocated ids
-  increment a salt and rehash. `/rev` subtrees additionally try hash domains
-  `1..=8` on collision with the existing node table, rebuilding the candidate
-  subtree per attempt.
-- Consequence: the same path always maps to its already assigned `NodeId`, and
-  identical content at two different paths gets different `NodeId`s — but under
-  hash collisions (or depending on the order of `/rev` resolutions) values can
-  differ across snapshots. Rely on stability within a snapshot, not across it.
+- **Immutable by OID** (blob, tree, commit) is shared through `Arc`:
+  `Arc<TreeTemplate>` is keyed by `tree_oid` and carries child names, modes,
+  sizes, child template `Arc`s, a flat name-sorted enumeration for `readdir`
+  and the template's `version`.
+- **Dependent on path, ref or time** (`NodeId`, `parent`, `mtime`, namespace
+  kind) is thin and versioned: `Node { id, parent, mtime, version, body }`.
+- **`version` is the single input** for `Attr::change` and for readdir cookie
+  verifiers.
+
+**Generations and `NodeId` allocation** (`Snapshot`):
+
+- A generation is `(prev: Option<Arc<Generation>>, delta: HashMap<NodeId, Arc<Node>>)`;
+  lookup checks `delta` first and then `prev`. The current generation is kept in
+  an `ArcSwap<Generation>`: a swap is an atomic compare-and-swap loop (`rcu`)
+  that rebuilds over the winning generation on a lost race, so concurrent
+  writers never lose a `delta`, and old generations stay alive through `Arc`
+  refcount for open handles (no manual ring of generations). Overlay chains
+  are bounded to `MAX_GENERATION_DEPTH` = 3 generations and compacted by
+  rebuilding a flat `HashMap`. Overlays are exercised by model tests and power
+  namespace hot-swap (#3); resolved `/rev` roots are snapshot-global nodes in
+  the slab cache, so resolving `/rev` does not install a generation.
+- The node table consists of the current generation chain plus a lock-free
+  `NodeSlab` cache (`ArcSwapOption` slots in segments published via `ArcSwap`)
+  holding materialised thin tree nodes that are also owned by their parent
+  directory's `TreeChildren`. A `reap` pass drops slab entries whose node has
+  no other strong owner (`Arc::strong_count == 1`), so nodes of generations
+  that are no longer referenced — and the child subtrees their `OnceLock`
+  held — are freed together. Reaping runs incrementally after generation
+  installs and directory materialisation. The slot pointer array itself is
+  indexed by monotonic `NodeId`, so empty slots cost a null pointer each; slot
+  indices are never reused for another node. Parent links live inline on
+  `Node`; no separate parent map is maintained.
+- `NodeId` comes from a monotonic counter shared across all generations of the
+  snapshot (`1, 2, …`); `ROOT` is fixed at `0` and `u64::MAX` is never handed
+  out. The counter saturates on exhaustion instead of wrapping to `ROOT`.
+  A `NodeId` is never reused for different content within or across
+  generations. Git-backed nodes (files, symlinks, tree directories, ref roots)
+  keep their `NodeId` immutable across generations — an updated tree root or
+  changed child gets a **new** `NodeId`, while old nodes keep resolving as long
+  as their generation (or an `Arc<Generation>` view pinning it) stays alive.
+  Once a generation is unreferenced by any live handle, its materialised
+  children may be reaped from the slab and then answer `Error::Stale`. Synthetic
+  namespace containers on a
+  changed path (`ROOT`, `/remotes`, intermediate buckets) may be overlaid in
+  `delta` under their existing `NodeId` so `lookup` from `ROOT` reaches the new
+  children; their `version` and `change` then change by the rule below.
+
+**Directory `version` and cookie verifiers**:
+
+- File/symlink `version` is a hash of `(blob oid, mode)`; a template directory's
+  `version` is a hash over its sorted `(child name, child version)` pairs; a
+  synthetic namespace directory's `version` is computed bottom-up from its
+  actual children. `Attr::change` of every node equals its `version`, so
+  `change` changes iff `version` changes. For a directory `version` — and thus
+  `change` — changes exactly when its child name set or a child's version
+  changes, including synthetic namespaces under a generation swap.
+- NFS `READDIR` takes its `cookieverf` from `Vfs::dir_version` when it returns
+  `Some` (`version.to_be_bytes()` for `Snapshot`), and falls back to the
+  server-wide epoch-derived verifier when `dir_version` is `None`.
 
 **`Attr` values in `Snapshot`**:
 
@@ -223,11 +299,10 @@ into `/rev/<sha>` (pass such a node explicitly to `check_invariants_at`). Both
   directories (`/`, `/heads`, `/tags`, `/remotes` and intermediate `/`-buckets)
   it is `snapshot_time`: the maximum committer time across all pinned commits,
   or `0` when none were pinned.
-- `change` — for git-backed nodes FNV-1a-64 of the git object id bytes
-  (`oid_change`: blob oid for files/symlinks, tree oid for git directories). For
-  namespace directories there is no git oid: `change` is hashed from child names
-  and their `change` values at `open`. A node's `change` is constant within the
-  snapshot; identical content at different paths shares `change`.
+- `change` — equals the node's `version` (see the `version` rule above): for
+  files/symlinks it is derived from `(blob oid, mode)` so identical files share
+  `change`; for directories it is derived from the child names and child
+  versions and is constant within a generation. `version` is its single input.
 - `mode` — file type plus fixed permissions from the tree entry's kind and exec
   bit (git's rwx bits beyond exec are not stored): regular non-exec `0o100644`,
   regular exec `0o100755`, symlink `0o120777`, directory `0o040755`.
@@ -316,7 +391,7 @@ Supported operations (can return `NFS4_OK`):
 |---|---|
 | sessions | `EXCHANGE_ID` (only `SP4_NONE` protection → `NOTSUPP` otherwise), `CREATE_SESSION` (callback sec flavors only `AUTH_NONE`/`AUTH_SYS`, else `NOTSUPP`), `DESTROY_SESSION`, `DESTROY_CLIENTID`, `BIND_CONN_TO_SESSION`, `RECLAIM_COMPLETE`, `SEQUENCE` — only valid as the **first** op in COMPOUND (a second `SEQUENCE` in the same COMPOUND gets `NFS4ERR_SEQUENCE_POS`); session setup enforces `ca_maxoperations` (`MAX_SERVER_OPERATIONS = 32`) |
 | navigation | `PUTFH`, `PUTPUBFH`, `PUTROOTFH` (both set CFH to `Vfs::root()`), `GETFH` (`filehandle` attr too; mounts the root on macOS), `LOOKUP`, `LOOKUPP`, `SAVEFH`, `RESTOREFH` |
-| reads | `OPEN` (no `create` → `ROFS` otherwise; write share access → `ROFS`; unsupported claim/open types → `NOTSUPP` or `ISDIR`/`SYMLINK`; issues a stateless `stateid` and moves CFH to the file), `READ` (stateid not validated), `CLOSE` (returns incremented `stateid`, no state stored), `READDIR` (returns `entry4` with `cookie = index + 3` and `name`/`attrs` from the bounded listing cache, `cookieverf` derived from `epoch`), `READLINK` (non-symlink CFH → `NFS4ERR_WRONG_TYPE`) |
+| reads | `OPEN` (no `create` → `ROFS` otherwise; write share access → `ROFS`; unsupported claim/open types → `NOTSUPP` or `ISDIR`/`SYMLINK`; issues a stateless `stateid` and moves CFH to the file), `READ` (stateid not validated), `CLOSE` (returns incremented `stateid`, no state stored), `READDIR` (returns `entry4` with `cookie = index + 3` and `name`/`attrs` from the bounded listing cache, `cookieverf` derived from `Vfs::dir_version` when `Some`, else from `epoch`), `READLINK` (non-symlink CFH → `NFS4ERR_WRONG_TYPE`) |
 | metadata | `GETATTR`, `ACCESS` (supports only `READ\|LOOKUP\|EXECUTE` = `0x23`; returns `supported & requested`), `SECINFO` and `SECINFO_NO_NAME` (return exactly one flavor, `AUTH_SYS`; `SECINFO` with a name resolves it via `Vfs::lookup` without following symlinks and maps failures like `LOOKUP` — missing child → `NOENT`, file CFH → `NOTDIR`, overlong name → `NAMETOOLONG`; CFH is cleared only on success), `VERIFY` and `NVERIFY` (unknown attributes in mask → `NFS4ERR_ATTRNOTSUPP`) |
 
 Name validation at the NFS boundary (`check_component`, used by `LOOKUP` and
@@ -376,9 +451,9 @@ Error mapping (`gitmnt_core::Error` → `nfsstat4`, exhaustive `vfs_status`):
 
 `LOOKUPP` details: no CFH → `NFS4ERR_NOFILEHANDLE`; CFH not a directory →
 `NFS4ERR_NOTDIR`. Otherwise it calls `Vfs::parent`: `Ok(p)` moves CFH to `p`,
-`Err(NotFound)` → `NFS4ERR_NOENT`. `Snapshot` keeps a `parents` map
-(`HashMap<NodeId, NodeId>`) built over directory children; `ROOT` has no parent
-entry, so `..` at the export root returns `NOENT` and never leaves the root. A
+`Err(NotFound)` → `NFS4ERR_NOENT`. `Snapshot` stores `parent: Option<NodeId>`
+inline on each thin node; `ROOT` has `None`, so `..` at the export root returns
+`NOENT` and never leaves the root. A
 different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSUPP`.
 
 - **File handle (`nfs_fh4` body, `nfs4/fh.rs`)**: exactly `FH_LEN = 16` bytes on
@@ -395,8 +470,8 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
     creates one `NfsServer` and mounts once (no in-process remount). The encoding
     is a pure function of `(epoch, NodeId)`, but the `epoch` value changes across
     process runs, so handles from a previous process run are rejected as stale
-    (modulo rare 32-bit `epoch` collisions). `READDIR`'s `cookieverf` is also
-    derived from `epoch`. Non-zero cookies with a mismatched `cookieverf` get
+    (modulo rare 32-bit `epoch` collisions). `READDIR`'s `cookieverf` is derived
+    from `Vfs::dir_version` (`version`) when `Some`, and from `epoch` otherwise. Non-zero cookies with a mismatched `cookieverf` get
     `NFS4ERR_NOT_SAME`; reserved cookies `1` and `2` get `NFS4ERR_BAD_COOKIE`
     (checked before `cookieverf`).
 - **READDIR pagination and listing cache**: `NfsServer` keeps a bounded LRU
@@ -564,18 +639,26 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
 ## 11. Caches and performance
 
 - **What is cached and what is not** (exact state in `Snapshot`):
-  - *Expanded node tables* (built eagerly for pinned ref trees, lazily per
-    `/rev/<sha>`): `nodes: HashMap<NodeId, Node>` (where `Node` holds `Attr` and
-    a body), and for directories `children: BTreeMap<String, NodeId>` (component
-    name → `NodeId` within that parent). There is **no** separate "path →
-    NodeId" lookup map and no parsed-tree cache by git oid: `lookup` walks
-    component by component through `children` maps, and two refs sharing a git
-    tree materialise separate per-path nodes.
-  - *Parent map*: `parents: HashMap<NodeId, NodeId>` for `parent()`/`LOOKUPP`.
-  - *Resolved `/rev` roots*: `rev_roots: HashMap<ObjectId, NodeId>` caches each
-    successfully resolved `/rev/<sha>` root once built; failed `/rev` lookups
-    are **not** cached (each retry calls `repo.commit(oid)` again — no
-    negative-lookup cache anywhere).
+  - *Tree templates*: `templates: RwLock<HashMap<ObjectId, Arc<TreeTemplate>>>`,
+    populated at open for every pinned ref tree and reused by `/rev` builds.
+    Each unique `tree_oid` is parsed once (its `blob_size` and symlink target
+    checks memoised per build); refs and `/rev` commits referencing the same
+    `tree_oid` share one `Arc<TreeTemplate>` (including child templates).
+  - *Generation overlays*: `generation: ArcSwap<Generation>` with immutable
+    `delta: HashMap<NodeId, Arc<Node>>` maps (initial namespace plus ref roots,
+    overlaid namespace containers). `lookup` checks `delta` then `prev` up to
+    the bounded chain depth (3, compacted by rebuilding).
+  - *Materialised thin-node slab cache*: `materialized: NodeSlab` — segments of
+    `ArcSwapOption<Node>` slots indexed directly by `NodeId` and a segment
+    vector in `ArcSwap`; caches materialised thin nodes of `TreeDir` children
+    plus `/rev` root nodes. Reads are lock-free; entries not strongly
+    referenced by any generation, parent `TreeChildren`, `rev_roots` or caller
+    are reaped incrementally (never reusing `NodeId`s).
+  - *Resolved `/rev` roots*: `rev_roots: RwLock<HashMap<ObjectId, Arc<Node>>>`
+    caches each successfully resolved `/rev/<sha>` root node once built and
+    holds its strong `Arc` (so its slab slot and materialised children are
+    never reaped); failed `/rev` lookups are **not** cached (no negative-lookup
+    cache).
   - *Blob cache*: a whole-blob LRU keyed by blob `ObjectId`, storing the entire
     uncompressed blob behind `Arc` (`Vec<u8>`). Budget: 64 MiB
     (`BLOB_CACHE_BYTES`) charging 96 bytes of entry overhead each
@@ -584,8 +667,9 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
     **not a page cache**: reading 4 KiB from an uncached 50 MiB file decompresses
     the whole 50 MiB blob (and files over `MAX_BLOB_BYTES` = 64 MiB are refused
     before fetching).
-  - *Temporary build-time maps* (pinned `commits` by commit oid and `blob_size`
-    memoization during `open`) live only during construction and are dropped.
+  - *Temporary build-time maps* (`commits` by commit oid during `open`, and
+    `sizes`/`symlink_lens` per template build) live only during construction
+    and are dropped.
 - **Eviction vs invalidation**: cached blob entries are evicted on capacity/LRU
   pressure (re-reading re-fetches from git). Because content for a given blob
   oid never changes, eviction never requires invalidating correctness — data
@@ -597,7 +681,10 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
   hits do not even touch the object database.
 - **`statfs` values** (`Snapshot::statfs`): `block_size = 4096`,
   `total_bytes = free_bytes = 1 TiB` (`REPORTED_CAPACITY = 1 << 40`), `total_files`
-  = current node count, `free_files = 0` ("nothing is free to allocate"),
+  = number of distinct node ids currently in the node table (generation chain
+  plus non-reaped slab cache entries; overlaid existing `NodeId`s do not add to
+  it and reaped entries subtract from it), `free_files = 0` ("nothing is free to
+  allocate"),
   `name_max = 255`, `fsid = self.epoch` (FNV-1a hash of all pinned refs with field
   lengths mixed in, or the commit-derived value in `open_rev`). Two mounts of the
   same pinned refs get the same `fsid` — `fsid` is stable per content snapshot,
@@ -607,7 +694,8 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
 
 ## 12. Testing
 
-Tests run on Unix (the `fixture` feature is Unix-only). Commands:
+Tests run on Unix (the `fixture` feature is Unix-only; `testing::MemVfs` is
+behind the `test-support` feature, enabled through dev-dependencies). Commands:
 
 ```sh
 cargo test --workspace
@@ -617,7 +705,7 @@ GITMNT_LIVE_MOUNT=1 cargo test -p gitmnt --test e2e_live_mount -- --nocapture
 | Level | Location | What it checks |
 |---|---|---|
 | Unit tests (`src`) | `gitmnt-core/src/lib.rs`, `gitmnt-nfs/src/*`, `gitmnt/src/run.rs` | `Error` display/`std::error::Error`, `NodeId`/`NAME_MAX` constants, default `parent` = `NotSupported`, struct derives; XDR/RPC/fh/session internals (`NfsServer`, `SignalTracker` signal-count state machine, etc.). No fixture repos here |
-| Invariant checker | `gitmnt-core/src/invariants.rs` + `gitmnt-core/tests/invariants.rs` | Executable contract subset (§6) run against `Snapshot` on fixtures, `testing::MemVfs` and adversarial `Vfs` wrappers (e.g. ignoring staleness, name limit edge cases) |
+| Invariant checker | `gitmnt-core/src/invariants.rs` + `gitmnt-core/tests/invariants.rs` + `snapshot::model_tests` | Executable contract subset (§6) run against `Snapshot` on fixtures, `testing::MemVfs` and adversarial `Vfs` wrappers, plus `check_generation_invariants` across ordered generation pairs (NodeId non-reuse, directory `change`/`dir_version` rule on swaps, compaction, lock-free concurrent reads/swaps) |
 | Fixture VFS tests (integration tests of `gitmnt-core`) | `gitmnt-core/tests/snapshot.rs`, `open_rev.rs` | `lookup`/`readdir`/`read`/`readlink` on fixture repos: symlinks, exec bit, empty file, unicode names (`café.txt`), nested branch `fix/ui` (spaces in filenames are tested in `gitmnt-git/tests/repo.rs`, not here), `.git` entries filtered (incl. nested), gitlink/submodule skipping, non-UTF-8 names skipped, size limits, namespace layout, `open_rev` single-commit root, error codes |
 | Golden byte tests | `gitmnt-nfs/tests/{xdr_golden,rpc_golden,compound_golden}.rs` | Exact request bytes → exact response bytes: XDR primitives and edge cases, RPC framing/`AUTH_SYS` parsing, COMPOUND ops and error bytes (`ROFS`, `NOENT`, `NOTDIR` and `STALE` via hex literals, `NOTSUPP`, `BADHANDLE`, `OP_ILLEGAL` and precedence such as `BADHANDLE` before `STALE`) |
 | NFS over TCP tests | `gitmnt-nfs/tests/tcp_server.rs` | Real loopback TCP server (`TcpServer`): sessions/COMPOUND, `PUTFH`/`READ`/`READDIR`, connection limits, clean shutdown against `Vfs` mocks |
@@ -637,14 +725,20 @@ path are not currently present.
 Rules that must survive future changes (layering rules are in §4 and are not
 repeated here):
 
-1. **Immutability of created content**: a created node's attributes and content
-   never change for the life of a snapshot. Only `/rev/<sha>` resolution may
-   append new nodes/parent links (`rev_roots`), once per commit oid. Blob-cache
-   evictions are capacity-only.
+1. **Immutability and generation order**: a node is immutable within a
+   generation; generations are ordered (new generation `delta` overlays `prev`);
+   old generations stay alive through `Arc` refcount while referenced, and
+   materialised nodes remain cached only while a live generation or materialised
+   parent still owns them. A node's `version` is the single input for its `change`,
+   for directories `change` and `dir_version` change iff the child set or a
+   child's version changes. Blob-cache evictions are capacity-only.
 2. **NodeId discipline**: `ROOT = 0` and `u64::MAX` are never allocated as normal
-   nodes; a NodeId handed out by a snapshot is never reassigned to another node
-   of that snapshot. Do not add cross-snapshot NodeId assumptions without
-   mixing snapshot identity into `NodeId`.
+   nodes; `NodeId`s come from one monotonic counter shared across all
+   generations of a snapshot and are never reused for different content within
+   or across generations (overlaid synthetic namespace containers keep their
+   container identity while their `version`/`change` follows their children).
+   Node-table reads stay lock-free and no lock is held across an ODB read.
+   Do not add cross-snapshot NodeId assumptions.
 3. **Read-only at both layers**: `Vfs` stays free of mutating methods (so
    `Snapshot` never emits `Error::ReadOnly`); `gitmnt-nfs` refuses filesystem
    mutations with `NFS4ERR_ROFS` (after `BADXDR`/`NOFILEHANDLE` checks on write
