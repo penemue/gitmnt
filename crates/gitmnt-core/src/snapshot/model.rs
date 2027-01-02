@@ -2,10 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use gitmnt_git::{ObjectId, RefSpace};
 
-use crate::{Attr, NodeId, NodeKind, Timestamp};
-
-use super::template::TreeTemplate;
-use super::{DIR_MODE, DIR_SIZE, MAX_PATH_BYTES};
+use crate::{NodeId, NodeKind, Timestamp};
 
 /// A directory of the synthetic namespace, as opposed to a git tree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,9 +17,9 @@ pub(super) enum Ns {
     Rev,
 }
 
-/// Payload of a template entry: child template or backing blob object id.
+/// Payload of a template entry: child git `tree` oid or backing blob object id.
 pub(super) enum TemplateBody {
-    Dir(Arc<TreeTemplate>),
+    Dir(ObjectId),
     Blob(ObjectId),
 }
 
@@ -60,30 +57,24 @@ pub(super) struct NsDirBody {
     pub(super) nlink: u32,
 }
 
-/// A git tree directory instance at a concrete path, backed by a shared template.
+/// A git tree directory instance at a concrete path, backed lazily by a shared
+/// shallow template of `tree_oid`.
 pub(super) struct TreeDirBody {
-    pub(super) template: Arc<TreeTemplate>,
+    pub(super) tree_oid: ObjectId,
     /// Full namespace path length of this directory in bytes (`0` for `open_rev` root).
     pub(super) path_len: usize,
-    /// Link count derived from child directories that fit `MAX_PATH_BYTES` at `path_len`.
-    pub(super) nlink: u32,
+    /// Link count derived from child directories fitting `MAX_PATH_BYTES`;
+    /// filled once the directory's shallow template is loaded.
+    pub(super) nlink: OnceLock<u32>,
     pub(super) children: OnceLock<TreeChildren>,
 }
 
 impl TreeDirBody {
-    /// A directory body whose `nlink` matches the children `materialize_children`
-    /// will actually expose at `path_len`, computed once without materialising them.
-    pub(super) fn new(template: Arc<TreeTemplate>, path_len: usize) -> Self {
-        let subdirs = template
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.body, TemplateBody::Dir(_)))
-            .filter(|entry| child_path_len(path_len, &entry.name) <= MAX_PATH_BYTES)
-            .count() as u32;
+    pub(super) fn new(tree_oid: ObjectId, path_len: usize) -> Self {
         Self {
-            template,
+            tree_oid,
             path_len,
-            nlink: 2u32.saturating_add(subdirs),
+            nlink: OnceLock::new(),
             children: OnceLock::new(),
         }
     }
@@ -102,25 +93,5 @@ pub(super) struct TreeChildren {
 impl Node {
     pub(super) fn is_dir(&self) -> bool {
         matches!(self.body, NodeBody::NsDir(_) | NodeBody::TreeDir(_))
-    }
-
-    pub(super) fn attr(&self, uid: u32, gid: u32) -> Attr {
-        let (kind, size, mode, nlink) = match &self.body {
-            NodeBody::NsDir(d) => (NodeKind::Dir, DIR_SIZE, DIR_MODE, d.nlink),
-            NodeBody::TreeDir(d) => (NodeKind::Dir, DIR_SIZE, DIR_MODE, d.nlink),
-            NodeBody::Blob {
-                size, kind, mode, ..
-            } => (*kind, *size, *mode, 1),
-        };
-        Attr {
-            kind,
-            size,
-            mode,
-            nlink,
-            uid,
-            gid,
-            mtime: self.mtime,
-            change: self.version,
-        }
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use gitmnt_git::{Commit, ObjectId, RefEntry, RefSpace, Repository};
 
@@ -8,7 +8,7 @@ use crate::{Error, NodeId, ROOT, Timestamp};
 use super::MAX_PATH_BYTES;
 use super::is_usable_name;
 use super::model::{DirChild, Node, NodeBody, Ns, NsDirBody, TreeDirBody};
-use super::template::{TreeTemplate, dir_version, tree_template};
+use super::template::{dir_version, tree_version};
 
 enum ChildSlot {
     Dir(usize),
@@ -33,7 +33,6 @@ pub(super) fn build_remotes_delta(
     current: &std::sync::Arc<super::slab::Generation>,
     repo: &Repository,
     refs: &[RefEntry],
-    templates: &RwLock<HashMap<ObjectId, Arc<TreeTemplate>>>,
     next_id: &dyn Fn() -> NodeId,
 ) -> Result<HashMap<NodeId, Arc<Node>>, Error> {
     let node_in = |id: NodeId| -> Option<Arc<Node>> { current.get(id) };
@@ -147,14 +146,14 @@ pub(super) fn build_remotes_delta(
             continue;
         }
 
-        let tree = tree_template(repo, commit.tree, templates)?;
+        let version = tree_version(commit.tree);
         let ref_mtime = Timestamp {
             secs: commit.time_secs,
             nanos: 0,
         };
         let parent_id = new_dirs[cur].id;
         let reusable = old_leaves.get(&(parent_id, leaf.to_owned())).filter(|old| {
-            old.version == tree.version
+            old.version == version
                 && old.mtime == ref_mtime
                 && matches!(old.body, NodeBody::TreeDir(_))
         });
@@ -164,8 +163,8 @@ pub(super) fn build_remotes_delta(
                 id: next_id(),
                 parent: Some(parent_id),
                 mtime: ref_mtime,
-                version: tree.version,
-                body: NodeBody::TreeDir(TreeDirBody::new(tree, path.len())),
+                version,
+                body: NodeBody::TreeDir(TreeDirBody::new(commit.tree, path.len())),
             }),
         };
         new_dirs[cur]
@@ -269,17 +268,15 @@ struct TempNsDir {
 }
 
 /// Builds the initial namespace directories and ref-root nodes of a snapshot.
-pub(super) struct NamespaceBuilder<'a> {
-    templates: &'a RwLock<HashMap<ObjectId, Arc<TreeTemplate>>>,
+pub(super) struct NamespaceBuilder {
     pub(super) next_id: NodeId,
     temp_ns: HashMap<NodeId, TempNsDir>,
     pub(super) out_nodes: HashMap<NodeId, Arc<Node>>,
 }
 
-impl<'a> NamespaceBuilder<'a> {
-    pub(super) fn new(templates: &'a RwLock<HashMap<ObjectId, Arc<TreeTemplate>>>) -> Self {
+impl NamespaceBuilder {
+    pub(super) fn new() -> Self {
         Self {
-            templates,
             next_id: 1,
             temp_ns: HashMap::new(),
             out_nodes: HashMap::new(),
@@ -314,7 +311,6 @@ impl<'a> NamespaceBuilder<'a> {
 
     pub(super) fn build_namespace(
         &mut self,
-        repo: &Repository,
         refs: &[RefEntry],
         commits: &HashMap<ObjectId, Commit>,
         mtime: Timestamp,
@@ -402,14 +398,14 @@ impl<'a> NamespaceBuilder<'a> {
                 continue;
             }
 
-            let tree = tree_template(repo, commit.tree, self.templates)?;
+            let version = tree_version(commit.tree);
             let id = self.alloc();
             let node = Arc::new(Node {
                 id,
                 parent: Some(dir),
                 mtime: ref_mtime,
-                version: tree.version,
-                body: NodeBody::TreeDir(TreeDirBody::new(tree, path.len())),
+                version,
+                body: NodeBody::TreeDir(TreeDirBody::new(commit.tree, path.len())),
             });
             self.out_nodes.insert(id, node);
             self.temp_ns

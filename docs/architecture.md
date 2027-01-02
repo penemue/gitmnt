@@ -30,7 +30,10 @@ In scope:
   lookup (or a single commit as the root with `--rev`);
 - the `Vfs` contract: `root`, `parent`, `lookup`, `getattr`, `readdir`, `read`,
   `readlink`, `statfs` (§6), mapped onto the NFSv4.1 operations of §9;
-- lazy resolution of `/rev/<sha>` subtrees and lazy reads of blobs from git
+- lazy, shallow loading of git trees: `open`/`open_rev` read no `tree` object,
+  a directory's template is read on its first access and blob sizes and
+  symlink target checks on its first materialisation, alongside lazy
+  resolution of `/rev/<sha>` subtrees and lazy reads of blob contents from git
   objects (nothing written to a working directory);
 - background fetch of remote-tracking branches and in-place `/remotes`
   hot-swap for default mounts (never for `--rev` mounts, §8);
@@ -216,21 +219,39 @@ node explicitly to `check_invariants_at`). Both
 
 **Snapshot pinning**:
 
-- `Snapshot::open` (default mode) reads refs once, builds one shared
-  `Arc<TreeTemplate>` per unique git `tree_oid`, and creates thin nodes for the
-  synthetic namespace and for each ref tree's root. Moving, creating or deleting
-  refs afterwards does not change `/heads`, `/tags` or `/rev`; `/remotes`
-  changes only through `Snapshot::refresh_remotes` (§8).
-- `Snapshot::open_rev` (`--rev`) makes the pinned commit's tree template the
-  filesystem root (`ROOT`); the `/heads`, `/tags`, `/remotes` and `/rev`
-  directories do not exist at all.
-- Thin nodes inside a git tree template are materialised from the already
-  in-memory template on first `lookup`/`readdir` of their parent directory and
-  recorded in the lock-free node slab cache and in the parent's `TreeChildren`;
-  materialisation performs no git object-database reads. Once materialised, a
-  node's attributes and content never change. Lazy *directory loading* from git
-  (deferring template/tree reads to first access) is deliberately **not** part
-  of this model (#1).
+- `Snapshot::open` (default mode) reads refs once and creates thin nodes only
+  for the synthetic namespace and for each ref tree's root (referencing its
+  `tree_oid`); it reads **no** git `tree` objects and builds no `TreeTemplate`s
+  at open time. Moving, creating or deleting refs afterwards does not change
+  `/heads`, `/tags` or `/rev`; `/remotes` changes only through
+  `Snapshot::refresh_remotes` (§8).
+- `Snapshot::open_rev` (`--rev`) exposes the pinned commit's root `tree_oid`
+  directly as the filesystem root (`ROOT`); the `/heads`, `/tags`, `/remotes`
+  and `/rev` directories do not exist at all, and no tree object is read at open.
+- **Lazy directory loading (#1)**: each `TreeDir` node holds its `tree_oid` and
+  loads that single shallow `TreeTemplate` (one `repo.tree` read, no recursion)
+  from the snapshot's `templates` cache on first `lookup`/`readdir`/`getattr` of
+  the directory. Thin children are materialised once per directory instance
+  (`OnceLock<TreeChildren>`) into the lock-free node slab cache and the parent's
+  `TreeChildren` from that directory's enriched entries. The first
+  materialisation of a directory computes its blob facts — file sizes and
+  validated symlink target lengths — for **that directory only**, cached once
+  per template in `OnceLock<Enriched>` as a size array aligned index-by-index
+  with `raw`; no `blob_size` calls at open.
+  `TreeDir` `nlink` is computed from the shallow template's child directory
+  names and cached in `OnceLock`, so `readdir` and `getattr` always agree — at a
+  price: because every `DirEntry.attr` carries the child directory's `nlink`,
+  `readdir` of a directory additionally loads the shallow template of **each
+  listed child directory** (one `repo.tree` per listed subdirectory, bounded by
+  the listing page size `limit`). A full recursive walk does not pay for this,
+  because it needs those child templates anyway when it descends; the extra
+  reads fall only on a listing that never descends. Exact `nlink` is kept
+  deliberately: substituting a placeholder would make `readdir` entry
+  attributes differ from `getattr` (the `attr == entry.attr` invariant of
+  `check_invariants`), so a child tree that cannot be read fails the whole
+  listing with `Error::Io` instead (see the object-availability bullet below).
+  Once materialised, a node's attributes and content never change (immutable
+  git objects keyed by OID guarantee snapshot consistency).
 - `/rev/<sha>` in default mode is resolved **lazily** on first `lookup` and
   cached in `rev_roots`; its root node is a snapshot-global node kept in the
   slab cache and held alive by `rev_roots` (so never reaped), rather than a
@@ -241,14 +262,31 @@ node explicitly to `check_invariants_at`). Both
   `git gc`/prune after start can remove an object: reading an uncached blob
   whose object is gone fails with `Error::Io`, and `lookup` of an `/rev/<sha>`
   whose commit is gone fails with `Error::NotFound` (failed `/rev` lookups are
-  not cached).
+  not cached). A missing or damaged `tree` object (pruned by `git gc`, absent
+  in a partial clone, broken repository) does not fail `Snapshot::open` or
+  `open_rev` either: it surfaces as `Error::Io` from the operation that first
+  needs that tree — `lookup`, `readdir` or `getattr` of the directory, and also
+  `readdir` of its parent, since every `DirEntry.attr` carries the child
+  directory's `nlink`. A failed template read caches nothing, so once the
+  object is readable again (for instance after a fetch) a later call can
+  succeed.
 
 **Data-model rule** (normative):
 
 - **Immutable by OID** (blob, tree, commit) is shared through `Arc`:
-  `Arc<TreeTemplate>` is keyed by `tree_oid` and carries child names, modes,
-  sizes, child template `Arc`s, a flat name-sorted enumeration for `readdir`
-  and the template's `version`.
+  `Arc<TreeTemplate>` is keyed by `tree_oid` in `templates` and is **shallow**:
+  `raw` holds the directory's own entries sorted by name bytes — name, kind,
+  mode, version and, as body, the child `tree_oid` (not a child template `Arc`)
+  or the backing blob oid. `raw` carries no size: it alone feeds `nlink`
+  (`nlink_at`) and serves as the input of enrichment. `enriched`
+  (`OnceLock<Enriched>`) holds only the blob facts, aligned index-by-index with
+  `raw`: `Some(size)` for an exposed entry (file blob size, validated symlink
+  target length, `DIR_SIZE` for a directory) and `None` for an entry the
+  directory does not expose. It is computed once per template, on the first
+  materialisation of any directory backed by that `tree_oid`, so entry names
+  and versions are never duplicated. `lookup` and `readdir` materialise the thin
+  children by zipping the two (`TreeTemplate::listed`), which keeps `raw`'s
+  name-byte order for binary search and cursor paging.
 - **Dependent on path, ref or time** (`NodeId`, `parent`, `mtime`, namespace
   kind) is thin and versioned: `Node { id, parent, mtime, version, body }`.
 - **`version` is the single input** for `Attr::change` and for readdir cookie
@@ -300,10 +338,12 @@ node explicitly to `check_invariants_at`). Both
 
 **Directory `version` and cookie verifiers**:
 
-- File/symlink `version` is a hash of `(blob oid, mode)`; a template directory's
-  `version` is a hash over its sorted `(child name, child version)` pairs; a
-  synthetic namespace directory's `version` is computed bottom-up from its
-  actual children. `Attr::change` of every node equals its `version`, so
+- File/symlink `version` is a hash of `(blob oid, mode)`; a git tree directory's
+  `version` (`tree_version`) is FNV-1a over its `tree_oid` bytes — a git `tree`
+  oid already commits to the entire recursive child set, so this needs no tree
+  read at open while still changing iff any descendant changes; a synthetic
+  namespace directory's `version` is computed bottom-up from its actual
+  children (`dir_version`). `Attr::change` of every node equals its `version`, so
   `change` changes iff `version` changes. For a directory `version` — and thus
   `change` — changes exactly when its child name set or a child's version
   changes, including synthetic namespaces under a generation swap.
@@ -324,8 +364,9 @@ node explicitly to `check_invariants_at`). Both
   or `0` when none were pinned.
 - `change` — equals the node's `version` (see the `version` rule above): for
   files/symlinks it is derived from `(blob oid, mode)` so identical files share
-  `change`; for directories it is derived from the child names and child
-  versions and is constant within a generation. `version` is its single input.
+  `change`; for git tree directories from `tree_oid` and for synthetic
+  namespace directories from child names and child versions, constant within a
+  generation. `version` is its single input.
 - `mode` — file type plus fixed permissions from the tree entry's kind and exec
   bit (git's rwx bits beyond exec are not stored): regular non-exec `0o100644`,
   regular exec `0o100755`, symlink `0o120777`, directory `0o040755`.
@@ -753,10 +794,17 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
 
 - **What is cached and what is not** (exact state in `Snapshot`):
   - *Tree templates*: `templates: RwLock<HashMap<ObjectId, Arc<TreeTemplate>>>`,
-    populated at open for every pinned ref tree and reused by `/rev` builds.
-    Each unique `tree_oid` is parsed once (its `blob_size` and symlink target
-    checks memoised per build); refs and `/rev` commits referencing the same
-    `tree_oid` share one `Arc<TreeTemplate>` (including child templates).
+    empty at open and populated lazily on first directory access (and reused by
+    `/rev` subtrees and generation overlays). Each unique `tree_oid` is parsed
+    **shallowly** once (only `repo.tree(tree_oid)` — one tree object's entries,
+    no child-tree visits, no `blob_size` or symlink reads). Refs and `/rev`
+    commits referencing the same `tree_oid` share one `Arc<TreeTemplate>`.
+    Blob facts (file `blob_size`, `DIR_SIZE` for a directory, validated symlink
+    target length, or "not exposed" for an unusable symlink) are computed once
+    per template on its first directory materialisation and cached in
+    `TreeTemplate::enriched` (`OnceLock<Enriched>`): a size array aligned
+    index-by-index with `raw`, so the shared entry names are not duplicated.
+    Per-directory `nlink` is cached in `TreeDirBody::nlink`.
   - *Generation overlays*: `generation: ArcSwap<Generation>` with immutable
     `delta: HashMap<NodeId, Arc<Node>>` maps (initial namespace plus ref roots,
     overlaid namespace containers on `/remotes` hot-swap, including `ROOT`).
@@ -783,9 +831,8 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
     **not a page cache**: reading 4 KiB from an uncached 50 MiB file decompresses
     the whole 50 MiB blob (and files over `MAX_BLOB_BYTES` = 64 MiB are refused
     before fetching).
-  - *Temporary build-time maps* (`commits` by commit oid during `open`, and
-    `sizes`/`symlink_lens` per template build) live only during construction
-    and are dropped.
+  - *Temporary build-time maps* (`commits` by commit oid during `open`)
+    live only during construction and are dropped.
 - **Eviction vs invalidation**: cached blob entries are evicted on capacity/LRU
   pressure (re-reading re-fetches from git). Because content for a given blob
   oid never changes, eviction never requires invalidating correctness — data

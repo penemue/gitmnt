@@ -58,13 +58,16 @@ cargo run --release -p gitmnt --example bench -- /path/to/intellij-community --r
 
 One server and one snapshot stay behind one live NetFS mount for the whole run. Timings are loopback TCP round trips (not kernel-cached mount reads). RSS is the resident set size: the physical memory the process currently occupies, here the server plus the client harness. Without `--rev`, the snapshot uses the ref namespace and the walk starts at `/`. Walks are unbounded by default; `--max-entries N` caps them and reports `truncated=true`.
 
-| Metric | Measured (1 run) |
-|---|---|
-| Snapshot `open_rev` | 1,999.7 ms |
-| NetFS mount (user-space, loopback) | 72.85 ms |
-| Walk of 374,316 entries (first / second pass) | 48,749.6 / 47,707.7 ms |
-| `stat` latency (p50 / p95 / p99) | 0.056 / 0.069 / 0.121 ms |
-| `READ` latency (p50 / p95 / p99) | 0.061 / 0.134 / 1.006 ms |
-| RSS after open / after mount / after walks | 648.78 / 649.42 / 726.20–730.22 MiB |
+Trees are loaded lazily: opening a snapshot reads no git tree objects and builds only thin namespace/ref-root nodes. It still reads one commit object per unique pinned commit (the snapshot `mtime` is the newest committer time), so the `open` column below is mostly those commit reads, and its RSS includes the touched pages of the git object database, not only the thin nodes.
 
-`Snapshot open_rev` is page-cache-sensitive (~0.7–2.8 s depending on OS cache warmth); RSS after open stays ~646–649 MiB.
+| Metric | `open_rev` (pinned commit) | `open` (5,063 refs, walk capped at 50,000 entries) |
+|---|---|---|
+| Snapshot open | 38.3 ms | 1,252.1 ms |
+| NetFS mount (user-space, loopback) | 32.12 ms | 91.46 ms |
+| Recursive walk (first / second pass) | 46,940.0 / 48,187.5 ms (full 374,316 entries) | 6,457.8 / 6,527.0 ms (50,000 entries) |
+| `stat` latency (p50 / p95 / p99) | 0.056 / 0.069 / 0.106 ms | 0.060 / 0.131 / 0.167 ms |
+| `READ` latency (p50 / p95 / p99) | 0.071 / 0.139 / 0.569 ms | 0.075 / 0.252 / 1.615 ms |
+| RSS after open / after mount | 52.83 / 58.12 MiB | 240.45 / 240.97 MiB |
+| RSS after walks | ~758 MiB (all 374k nodes materialised) | 551–580 MiB |
+
+Before lazy loading, `open_rev` took ~2.0–2.9 s and ~647 MiB RSS after open; full `open` across 5,063 refs took ~58 s and ~3.25 GiB RSS (and OOMed before #4). Full walks materialise every visited node's thin `Node` and directory `TreeChildren`, so post-walk RSS reflects the walked set, not open cost.

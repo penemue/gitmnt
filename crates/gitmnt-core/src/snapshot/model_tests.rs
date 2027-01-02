@@ -4,7 +4,7 @@ use gitmnt_git::RefSpace;
 use gitmnt_git::fixture::Fixture;
 
 use super::model::NsDirBody;
-use super::template::{TemplateEntry, dir_version};
+use super::template::{TemplateEntry, dir_version, tree_version};
 
 struct GenerationView<'a> {
     snap: &'a Snapshot,
@@ -94,17 +94,16 @@ fn ns_node(id: NodeId, parent: Option<NodeId>, mtime: Timestamp, body: NsDirBody
 }
 
 fn some_real_file_entry(template: &TreeTemplate) -> TemplateEntry {
-    for entry in &template.entries {
+    for entry in &template.raw {
         if entry.kind == NodeKind::File {
             return TemplateEntry {
                 name: entry.name.clone(),
                 kind: entry.kind,
                 mode: entry.mode,
-                size: entry.size,
                 version: entry.version.wrapping_add(1),
                 body: match &entry.body {
                     TemplateBody::Blob(oid) => TemplateBody::Blob(*oid),
-                    TemplateBody::Dir(t) => TemplateBody::Dir(Arc::clone(t)),
+                    TemplateBody::Dir(oid) => TemplateBody::Dir(*oid),
                 },
             };
         }
@@ -144,9 +143,13 @@ fn templates_are_shared_by_oid_across_paths() {
         let NodeBody::TreeDir(b_dir) = &b_node.body else {
             panic!("ref root is a TreeDir");
         };
+        assert_eq!(a_dir.tree_oid, b_dir.tree_oid);
         assert!(
-            Arc::ptr_eq(&a_dir.template, &b_dir.template),
-            "identical git tree_oid shares one Arc<TreeTemplate>"
+            Arc::ptr_eq(
+                &snap.template(a_dir.tree_oid).unwrap(),
+                &snap.template(b_dir.tree_oid).unwrap()
+            ),
+            "identical git tree_oid shares one lazy Arc<TreeTemplate>"
         );
     }
 
@@ -179,19 +182,25 @@ fn generation_overlay_keeps_old_nodes_and_directory_versions_track_children() {
     let origin = snap.lookup(remotes, "origin").expect("origin");
     let old_main = snap.lookup(origin, "main").expect("old origin/main");
     let old_main_node = snap.get_node(old_main).unwrap();
-    let old_main_attr = old_main_node.attr(snap.uid, snap.gid);
-    let old_template = match &old_main_node.body {
-        NodeBody::TreeDir(d) => Arc::clone(&d.template),
+    let old_main_attr = snap.getattr(old_main).unwrap();
+    let old_tree_oid = match &old_main_node.body {
+        NodeBody::TreeDir(d) => d.tree_oid,
         _ => panic!("origin/main must be a git tree"),
     };
+    let old_template = snap.template(old_tree_oid).unwrap();
 
     // A small tree template with one real file entry whose version differs from the old tree's.
     let file_entry = some_real_file_entry(&old_template);
     let new_version = dir_version([(file_entry.name.as_ref(), file_entry.version)].into_iter());
+    let small_tree_oid = ObjectId::from_hex("00000000000000000000000000000000000000aa").unwrap();
     let small_template = Arc::new(TreeTemplate {
-        entries: vec![file_entry].into_boxed_slice(),
-        version: new_version,
+        raw: vec![file_entry].into_boxed_slice(),
+        enriched: std::sync::OnceLock::new(),
     });
+    snap.templates
+        .write()
+        .unwrap()
+        .insert(small_tree_oid, small_template);
 
     let tags = snap.lookup(root, "tags").expect("tags");
     let tags_change_before = snap.getattr(tags).unwrap().change;
@@ -206,9 +215,9 @@ fn generation_overlay_keeps_old_nodes_and_directory_versions_track_children() {
             secs: 999,
             nanos: 0,
         },
-        version: small_template.version,
+        version: new_version,
         body: NodeBody::TreeDir(TreeDirBody::new(
-            small_template,
+            small_tree_oid,
             "/remotes/origin/main".len(),
         )),
     });
@@ -329,7 +338,7 @@ fn cross_generation_checker_rejects_reused_file_node_id() {
         version: file_node.version.wrapping_add(12345),
         body: NodeBody::Blob {
             oid: ObjectId::from_hex("0000000000000000000000000000000000000002").unwrap(),
-            size: file_node.attr(snap.uid, snap.gid).size + 1,
+            size: snap.getattr(file_id).unwrap().size + 1,
             kind: NodeKind::File,
             mode: FILE_MODE,
         },
@@ -656,17 +665,22 @@ fn tree_dir_nlink_counts_only_children_that_fit_the_path_limit() {
     let snap = Snapshot::open(fixture.repo_path()).expect("open");
     let mtime = Timestamp { secs: 1, nanos: 0 };
 
+    let sub_tree_oid = ObjectId::from_hex("00000000000000000000000000000000000000b1").unwrap();
+    let root_tree_oid = ObjectId::from_hex("00000000000000000000000000000000000000b2").unwrap();
     let sub_template = Arc::new(TreeTemplate {
-        entries: Box::new([]),
-        version: 42,
+        raw: Box::new([]),
+        enriched: std::sync::OnceLock::new(),
     });
+    snap.templates
+        .write()
+        .unwrap()
+        .insert(sub_tree_oid, sub_template);
     let dir_entry = |name: &str| TemplateEntry {
         name: name.into(),
         kind: NodeKind::Dir,
         mode: DIR_MODE,
-        size: DIR_SIZE,
-        version: sub_template.version,
-        body: TemplateBody::Dir(Arc::clone(&sub_template)),
+        version: 42,
+        body: TemplateBody::Dir(sub_tree_oid),
     };
     let repo = Repository::open(fixture.repo_path()).expect("repo");
     let refs = repo.refs().expect("refs");
@@ -675,11 +689,16 @@ fn tree_dir_nlink_counts_only_children_that_fit_the_path_limit() {
     let mut file_entry = some_real_file_entry(&branch_template);
     file_entry.name = "f".into();
 
-    let entries = vec![dir_entry("a"), file_entry, dir_entry("long_dir")];
+    let raw = vec![dir_entry("a"), file_entry, dir_entry("long_dir")];
+    let template_version = tree_version(root_tree_oid);
     let template = Arc::new(TreeTemplate {
-        version: dir_version(entries.iter().map(|e| (e.name.as_ref(), e.version))),
-        entries: entries.into_boxed_slice(),
+        raw: raw.into_boxed_slice(),
+        enriched: std::sync::OnceLock::new(),
     });
+    snap.templates
+        .write()
+        .unwrap()
+        .insert(root_tree_oid, template);
 
     // At this path "a" fits within MAX_PATH_BYTES but "long_dir" does not.
     let path_len = MAX_PATH_BYTES - 6;
@@ -688,8 +707,8 @@ fn tree_dir_nlink_counts_only_children_that_fit_the_path_limit() {
         id: deep_id,
         parent: Some(snap.root()),
         mtime,
-        version: template.version,
-        body: NodeBody::TreeDir(TreeDirBody::new(Arc::clone(&template), path_len)),
+        version: template_version,
+        body: NodeBody::TreeDir(TreeDirBody::new(root_tree_oid, path_len)),
     });
     let mut delta = HashMap::new();
     delta.insert(deep_id, deep_dir);
@@ -710,8 +729,8 @@ fn tree_dir_nlink_counts_only_children_that_fit_the_path_limit() {
         id: shallow_id,
         parent: Some(snap.root()),
         mtime,
-        version: template.version,
-        body: NodeBody::TreeDir(TreeDirBody::new(template, 8)),
+        version: template_version,
+        body: NodeBody::TreeDir(TreeDirBody::new(root_tree_oid, 8)),
     });
     let mut delta = HashMap::new();
     delta.insert(shallow_id, shallow_dir);
@@ -812,16 +831,16 @@ fn unreferenced_materialized_nodes_are_reclaimed_with_generations() {
 
     let replacement = {
         let branch_node = snap.get_node(branch_id).unwrap();
-        let (template, path_len, parent) = match &branch_node.body {
-            NodeBody::TreeDir(d) => (Arc::clone(&d.template), d.path_len, branch_node.parent),
+        let (tree_oid, path_len, parent) = match &branch_node.body {
+            NodeBody::TreeDir(d) => (d.tree_oid, d.path_len, branch_node.parent),
             _ => panic!("ref root must be a TreeDir"),
         };
         Arc::new(Node {
             id: branch_id,
             parent,
             mtime,
-            version: template.version,
-            body: NodeBody::TreeDir(TreeDirBody::new(template, path_len)),
+            version: tree_version(tree_oid),
+            body: NodeBody::TreeDir(TreeDirBody::new(tree_oid, path_len)),
         })
     };
     let mut delta = HashMap::new();
@@ -1016,4 +1035,280 @@ fn rev_lookup_through_pinned_view_resolves_in_that_view() {
     }
     assert_eq!(view.getattr(rev_root), Ok(attr));
     assert_eq!(snap.getattr(rev_root), Ok(attr));
+}
+
+#[test]
+fn open_and_open_rev_defer_all_tree_templates_and_child_enrichment() {
+    use gitmnt_git::fixture::HELLO_FILE;
+
+    let fixture = Fixture::new();
+    let repo = Repository::open(fixture.repo_path()).unwrap();
+    let refs = repo.refs().unwrap();
+    let main_ref = refs
+        .iter()
+        .find(|r| r.space == gitmnt_git::RefSpace::Heads)
+        .expect("heads ref");
+
+    let snap = Snapshot::open(fixture.repo_path()).expect("open");
+    assert!(
+        snap.templates.read().unwrap().is_empty(),
+        "Snapshot::open must not parse any tree template"
+    );
+
+    let branch_root = walk_ref(&snap, main_ref);
+    assert!(
+        snap.templates.read().unwrap().is_empty(),
+        "walking namespace directories down to a ref root must not load tree templates"
+    );
+
+    let hello_id = snap
+        .lookup(branch_root, HELLO_FILE)
+        .expect("lookup root file");
+    assert_eq!(
+        snap.templates.read().unwrap().len(),
+        1,
+        "first lookup loads the shallow template of that directory only"
+    );
+    let hello_attr = snap.getattr(hello_id).unwrap();
+    assert!(hello_attr.size > 0, "file size is populated lazily");
+
+    // Child directories' templates stay unrequested after a file lookup at root.
+    let branch_node = snap.get_node(branch_root).unwrap();
+    let NodeBody::TreeDir(branch_dir) = &branch_node.body else {
+        panic!("branch root is a TreeDir");
+    };
+    let children = branch_dir
+        .children
+        .get()
+        .expect("root children materialised");
+    for child in &children.entries {
+        if let NodeBody::TreeDir(sub_dir) = &child.node.body {
+            assert!(sub_dir.children.get().is_none(), "subdir not materialised");
+            assert!(
+                sub_dir.nlink.get().is_none(),
+                "file lookup does not compute child subdir nlinks"
+            );
+        }
+    }
+
+    let rev_snap = Snapshot::open_rev(fixture.repo_path(), main_ref.commit).expect("open_rev");
+    assert!(
+        rev_snap.templates.read().unwrap().is_empty(),
+        "open_rev must not parse the root tree template"
+    );
+    assert_eq!(
+        rev_snap.statfs().total_files,
+        1,
+        "only root node at open_rev"
+    );
+    assert_eq!(
+        rev_snap.getattr(rev_snap.root()).unwrap().kind,
+        NodeKind::Dir
+    );
+    assert_eq!(rev_snap.templates.read().unwrap().len(), 1);
+}
+
+/// Runs `git hash-object --stdin` in `dir` over `content` and returns the blob
+/// object id; `write` stores the object in the repository's object database.
+fn hash_blob(dir: &std::path::Path, content: &[u8], write: bool) -> ObjectId {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut args = vec!["hash-object"];
+    if write {
+        args.push("-w");
+    }
+    args.push("--stdin");
+    let mut child = gitmnt_git::fixture::git_command(dir)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git hash-object");
+    child
+        .stdin
+        .as_mut()
+        .expect("git hash-object stdin")
+        .write_all(content)
+        .expect("write the blob content to git");
+    let output = child.wait_with_output().expect("wait for git hash-object");
+    assert!(
+        output.status.success(),
+        "git hash-object failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let hex = String::from_utf8(output.stdout).expect("hash-object prints an oid");
+    ObjectId::from_hex(hex.trim()).expect("hash-object prints a hex oid")
+}
+
+#[test]
+fn a_missing_tree_object_fails_on_access_and_is_not_cached() {
+    let fixture = Fixture::new();
+    let snap = Snapshot::open(fixture.repo_path()).expect("open");
+    let missing_tree = ObjectId::from_hex("00000000000000000000000000000000000000ff").unwrap();
+    let id = snap.alloc_id();
+    let node = Arc::new(Node {
+        id,
+        parent: Some(snap.root()),
+        mtime: Timestamp { secs: 1, nanos: 0 },
+        version: tree_version(missing_tree),
+        body: NodeBody::TreeDir(TreeDirBody::new(missing_tree, "/heads/missing".len())),
+    });
+    snap.materialized.insert(id, Arc::clone(&node));
+
+    // Lazy tree loading moved this failure out of `open`: reading the tree of a
+    // directory whose object is gone (gc, partial clone, damaged repository)
+    // answers `Error::Io` from the operation that needs the tree.
+    assert_eq!(
+        snap.getattr(id),
+        Err(Error::Io),
+        "getattr needs the tree for the directory's nlink"
+    );
+    assert_eq!(
+        snap.lookup(id, "x"),
+        Err(Error::Io),
+        "lookup needs the tree for the directory's children"
+    );
+    assert_eq!(
+        snap.readdir(id, None, usize::MAX).err(),
+        Some(Error::Io),
+        "readdir needs the tree for the directory's children"
+    );
+    assert!(
+        snap.templates.read().unwrap().get(&missing_tree).is_none(),
+        "a failed tree read must not populate the template cache"
+    );
+}
+
+#[test]
+fn an_enrichment_failure_is_not_cached_and_a_retry_succeeds() {
+    let fixture = Fixture::new();
+    let snap = Snapshot::open(fixture.repo_path()).expect("open");
+
+    // `hash-object` without `-w` only computes the oid, so the blob the
+    // template points at does not exist yet and the first enrichment has to
+    // fail.
+    let content = b"gitmnt lazy enrichment retry\n";
+    let blob_oid = hash_blob(fixture.repo_path(), content, false);
+    let tree_oid = ObjectId::from_hex("00000000000000000000000000000000000000fe").unwrap();
+    let template = Arc::new(TreeTemplate {
+        raw: vec![TemplateEntry {
+            name: "lazy.txt".into(),
+            kind: NodeKind::File,
+            mode: FILE_MODE,
+            version: 1,
+            body: TemplateBody::Blob(blob_oid),
+        }]
+        .into_boxed_slice(),
+        enriched: std::sync::OnceLock::new(),
+    });
+    snap.templates
+        .write()
+        .unwrap()
+        .insert(tree_oid, Arc::clone(&template));
+
+    let id = snap.alloc_id();
+    let node = Arc::new(Node {
+        id,
+        parent: Some(snap.root()),
+        mtime: Timestamp { secs: 1, nanos: 0 },
+        version: tree_version(tree_oid),
+        body: NodeBody::TreeDir(TreeDirBody::new(tree_oid, "/heads/lazy".len())),
+    });
+    snap.materialized.insert(id, Arc::clone(&node));
+
+    assert_eq!(
+        snap.readdir(id, None, usize::MAX).err(),
+        Some(Error::Io),
+        "the blob object does not exist yet"
+    );
+    assert!(
+        template.enriched.get().is_none(),
+        "a failed enrichment must not be cached on the template"
+    );
+
+    // Once the object exists, the next attempt enriches the template instead
+    // of staying poisoned by the first failure.
+    assert_eq!(
+        hash_blob(fixture.repo_path(), content, true),
+        blob_oid,
+        "writing the same content stores the object under the hashed oid"
+    );
+    let entries = snap
+        .readdir(id, None, usize::MAX)
+        .expect("retry after the object exists");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "lazy.txt");
+    assert_eq!(entries[0].attr.size, content.len() as u64);
+    assert!(template.enriched.get().is_some());
+}
+
+#[test]
+fn readdir_loads_the_shallow_template_of_each_listed_child_directory() {
+    let fixture = Fixture::new();
+    let repo = Repository::open(fixture.repo_path()).expect("repo");
+    let refs = repo.refs().expect("refs");
+    let main_ref = refs
+        .iter()
+        .find(|r| r.space == gitmnt_git::RefSpace::Heads)
+        .expect("heads ref");
+    let snap = Snapshot::open(fixture.repo_path()).expect("open");
+    assert!(snap.templates.read().unwrap().is_empty());
+    let branch_root = walk_ref(&snap, main_ref);
+
+    let entries = snap
+        .readdir(branch_root, None, usize::MAX)
+        .expect("list the branch root");
+
+    // A git directory's `nlink` comes from its own shallow template and every
+    // `DirEntry.attr` carries it, so listing a directory loads its own template
+    // plus one per listed child directory. Exact `nlink` in listing entries is
+    // what keeps `readdir` and `getattr` attributes identical, and a full walk
+    // needs those child templates anyway: only a listing that never descends
+    // into its subdirectories pays for templates it does not read.
+    let branch_node = snap.get_node(branch_root).expect("branch root node");
+    let NodeBody::TreeDir(branch_dir) = &branch_node.body else {
+        panic!("branch root is a TreeDir");
+    };
+    let children = branch_dir
+        .children
+        .get()
+        .expect("root children materialised");
+    let child_dirs: Vec<&TreeDirBody> = children
+        .entries
+        .iter()
+        .filter_map(|child| match &child.node.body {
+            NodeBody::TreeDir(dir) => Some(dir),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !child_dirs.is_empty(),
+        "the fixture branch root has subdirectories"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.attr.kind == NodeKind::Dir)
+            .count(),
+        child_dirs.len(),
+        "every listed subdirectory is a git tree directory"
+    );
+    let mut expected = HashSet::new();
+    expected.insert(branch_dir.tree_oid);
+    for dir in &child_dirs {
+        expected.insert(dir.tree_oid);
+    }
+    let loaded: HashSet<ObjectId> = snap.templates.read().unwrap().keys().copied().collect();
+    assert_eq!(
+        loaded, expected,
+        "the listing loaded its own shallow template and one per listed child directory"
+    );
+    for dir in child_dirs {
+        assert!(
+            dir.nlink.get().is_some(),
+            "the child directory's nlink was computed while listing its parent"
+        );
+    }
 }

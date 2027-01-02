@@ -1,186 +1,207 @@
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use gitmnt_git::{EntryKind, ObjectId, Repository, TreeEntry};
 
 use crate::{Error, NodeKind};
 
-use super::model::TemplateBody;
+use super::model::{TemplateBody, child_path_len};
 use super::{
     DIR_MODE, DIR_SIZE, EXEC_MODE, FILE_MODE, FNV_OFFSET, FNV_PRIME, GIT_DIR_NAME, MAX_BLOB_BYTES,
     MAX_PATH_BYTES, SYMLINK_MODE, git_error, is_usable_name,
 };
 
-/// Immutable, `Arc`-shared representation of one git `tree` object.
+/// Immutable, `Arc`-shared representation of one git `tree` object (shallow).
+///
+/// Building a template reads only `repo.tree(oid)`: no child tree is visited and
+/// no `blob_size` or symlink blob is read. Blob facts are computed once on first
+/// directory materialisation and cached in `enriched`, index-aligned with `raw`
+/// so the shared entry names and kinds are not duplicated.
 pub(super) struct TreeTemplate {
-    /// Flat listing sorted by name bytes: serves `lookup` and `readdir`.
-    pub(super) entries: Box<[TemplateEntry]>,
-    /// Hash of child names and child versions.
-    pub(super) version: u64,
+    /// Shallow entries sorted by name bytes: `Dir` bodies hold child `tree_oid`,
+    /// `Blob` bodies hold the blob oid.
+    pub(super) raw: Box<[TemplateEntry]>,
+    /// Blob facts aligned with the indexes of `raw`, populated once on first
+    /// directory materialisation.
+    pub(super) enriched: OnceLock<Enriched>,
+}
+
+/// Blob facts of one git tree, aligned index-by-index with [`TreeTemplate::raw`].
+pub(super) struct Enriched {
+    /// Size of an exposed entry: `DIR_SIZE` for a directory, the blob length for
+    /// a file, the validated target length for a symlink. `None` marks an entry
+    /// the directory does not expose (a symlink whose target cannot be
+    /// represented).
+    sizes: Box<[Option<u64>]>,
+}
+
+impl TreeTemplate {
+    /// Link count of a directory instance at `path_len` backed by this template,
+    /// counting only child directories that fit `MAX_PATH_BYTES`.
+    pub(super) fn nlink_at(&self, path_len: usize) -> u32 {
+        let subdirs = self
+            .raw
+            .iter()
+            .filter(|entry| matches!(entry.body, TemplateBody::Dir(_)))
+            .filter(|entry| child_path_len(path_len, &entry.name) <= MAX_PATH_BYTES)
+            .count() as u32;
+        2u32.saturating_add(subdirs)
+    }
+
+    /// Blob facts of this one git tree, computed once on first call: each blob
+    /// size and symlink target is read once per unique oid of the directory, and
+    /// the template is shared by every path referencing its `tree_oid`, so one
+    /// git tree is enriched at most once. Errors are not cached, so a later call
+    /// may retry after a transient fault.
+    pub(super) fn enriched(&self, repo: &Repository) -> Result<&Enriched, Error> {
+        if let Some(enriched) = self.enriched.get() {
+            return Ok(enriched);
+        }
+        let built = enrich_entries(repo, &self.raw)?;
+        let _ = self.enriched.set(built);
+        Ok(self.enriched.get().expect("enriched just initialized"))
+    }
+
+    /// Entries this directory exposes, in name-byte order, each paired with its
+    /// size. One pass over `raw`, so the result stays sorted by name bytes (as
+    /// `lookup` and `readdir` require) and skips the entries `enriched` does not
+    /// expose.
+    pub(super) fn listed<'a>(
+        &'a self,
+        enriched: &'a Enriched,
+    ) -> impl Iterator<Item = (&'a TemplateEntry, u64)> + 'a {
+        self.raw
+            .iter()
+            .zip(enriched.sizes.iter())
+            .filter_map(|(entry, size)| size.map(|size| (entry, size)))
+    }
 }
 
 /// One entry of a [`TreeTemplate`]: git-object and path-shape facts, no per-path state.
+///
+/// The entry carries no size: sizes are blob facts and live in [`Enriched`],
+/// index-aligned with [`TreeTemplate::raw`].
 pub(super) struct TemplateEntry {
     pub(super) name: Box<str>,
     pub(super) kind: NodeKind,
     pub(super) mode: u32,
-    pub(super) size: u64,
     pub(super) version: u64,
     pub(super) body: TemplateBody,
 }
 
-/// One frame of the iterative template builder.
-struct TemplateFrame {
-    oid: ObjectId,
-    name: String,
-    rel_len: usize,
-    entries: Vec<TreeEntry>,
-    next: usize,
-    out: Vec<TemplateEntry>,
-}
-
-/// Builds or fetches the `Arc<TreeTemplate>` for `root_oid`, deduplicating every
-/// git tree object through `cache`. Git objects are read without holding any
-/// cache lock; cache insertion is a short map update.
+/// Builds or fetches the shallow `Arc<TreeTemplate>` for `tree_oid`, deduplicating
+/// git tree objects through `cache`. Only this single `tree` object is read; the
+/// cache lock is not held across the object-database read.
 pub(super) fn tree_template(
     repo: &Repository,
-    root_oid: ObjectId,
+    tree_oid: ObjectId,
     cache: &RwLock<HashMap<ObjectId, Arc<TreeTemplate>>>,
 ) -> Result<Arc<TreeTemplate>, Error> {
-    if let Some(found) = lock_read_map(cache).get(&root_oid) {
+    if let Some(found) = lock_read_map(cache).get(&tree_oid) {
         return Ok(Arc::clone(found));
     }
 
-    let root_entries = repo.tree(root_oid).map_err(git_error)?;
-    let mut stack = vec![TemplateFrame {
-        oid: root_oid,
-        name: String::new(),
-        rel_len: 0,
-        entries: root_entries,
-        next: 0,
-        out: Vec::new(),
-    }];
-    let mut sizes: HashMap<ObjectId, u64> = HashMap::new();
-    let mut symlink_lens: HashMap<ObjectId, Option<u64>> = HashMap::new();
-
-    loop {
-        let is_done = stack
-            .last()
-            .is_some_and(|top| top.next >= top.entries.len());
-        if is_done {
-            let frame = stack.pop().expect("stack is not empty");
-            let mut entries = frame.out;
-            entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-            entries.dedup_by(|a, b| a.name == b.name);
-            let version = dir_version(entries.iter().map(|e| (e.name.as_ref(), e.version)));
-            let built = Arc::new(TreeTemplate {
-                entries: entries.into_boxed_slice(),
-                version,
-            });
-            let canonical = {
-                let mut guard = lock_write_map(cache);
-                Arc::clone(guard.entry(frame.oid).or_insert_with(|| Arc::clone(&built)))
-            };
-            match stack.last_mut() {
-                Some(parent) => {
-                    parent.out.push(TemplateEntry {
-                        name: frame.name.into_boxed_str(),
-                        kind: NodeKind::Dir,
-                        mode: DIR_MODE,
-                        size: DIR_SIZE,
-                        version: canonical.version,
-                        body: TemplateBody::Dir(canonical),
-                    });
-                    continue;
-                }
-                None => return Ok(canonical),
-            }
-        }
-
-        let top = stack.last_mut().expect("stack is not empty");
-        let entry = top.entries[top.next].clone();
-        top.next += 1;
+    let tree_entries = repo.tree(tree_oid).map_err(git_error)?;
+    let mut raw = Vec::with_capacity(tree_entries.len());
+    for entry in &tree_entries {
         if entry.kind == EntryKind::Gitlink {
             continue;
         }
-        let Some(name) = usable_entry_name(&entry) else {
+        let Some(name) = usable_entry_name(entry) else {
             continue;
         };
-        let rel_len = top.rel_len + 1 + name.len();
-        if rel_len > MAX_PATH_BYTES {
-            continue;
-        }
-
-        match entry.kind {
-            EntryKind::Dir => {
-                let cached = lock_read_map(cache).get(&entry.id).cloned();
-                if let Some(template) = cached {
-                    top.out.push(TemplateEntry {
-                        name: name.into(),
-                        kind: NodeKind::Dir,
-                        mode: DIR_MODE,
-                        size: DIR_SIZE,
-                        version: template.version,
-                        body: TemplateBody::Dir(template),
-                    });
-                    continue;
-                }
-                let entries = repo.tree(entry.id).map_err(git_error)?;
-                stack.push(TemplateFrame {
-                    oid: entry.id,
-                    name: name.to_owned(),
-                    rel_len,
-                    entries,
-                    next: 0,
-                    out: Vec::new(),
-                });
-            }
+        let (kind, mode, version, body) = match entry.kind {
+            EntryKind::Dir => (
+                NodeKind::Dir,
+                DIR_MODE,
+                tree_version(entry.id),
+                TemplateBody::Dir(entry.id),
+            ),
             EntryKind::File => {
-                let size = match sizes.get(&entry.id) {
-                    Some(size) => *size,
-                    None => {
-                        let size = repo.blob_size(entry.id).map_err(git_error)?;
-                        sizes.insert(entry.id, size);
-                        size
-                    }
-                };
                 let mode = if entry.mode == EXEC_MODE {
                     EXEC_MODE
                 } else {
                     FILE_MODE
                 };
-                top.out.push(TemplateEntry {
-                    name: name.into(),
-                    kind: NodeKind::File,
+                (
+                    NodeKind::File,
                     mode,
-                    size,
-                    version: entry_version(&entry.id, mode),
-                    body: TemplateBody::Blob(entry.id),
-                });
+                    entry_version(&entry.id, mode),
+                    TemplateBody::Blob(entry.id),
+                )
             }
-            EntryKind::Symlink => {
-                let target_len = match symlink_lens.get(&entry.id) {
-                    Some(cached) => *cached,
-                    None => {
-                        let measured = symlink_target_len(repo, entry.id)?;
-                        symlink_lens.insert(entry.id, measured);
-                        measured
-                    }
-                };
-                if let Some(size) = target_len {
-                    top.out.push(TemplateEntry {
-                        name: name.into(),
-                        kind: NodeKind::Symlink,
-                        mode: SYMLINK_MODE,
-                        size,
-                        version: entry_version(&entry.id, SYMLINK_MODE),
-                        body: TemplateBody::Blob(entry.id),
-                    });
+            EntryKind::Symlink => (
+                NodeKind::Symlink,
+                SYMLINK_MODE,
+                entry_version(&entry.id, SYMLINK_MODE),
+                TemplateBody::Blob(entry.id),
+            ),
+            EntryKind::Gitlink => continue,
+        };
+        raw.push(TemplateEntry {
+            name: name.into(),
+            kind,
+            mode,
+            version,
+            body,
+        });
+    }
+    raw.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    raw.dedup_by(|a, b| a.name == b.name);
+
+    let built = Arc::new(TreeTemplate {
+        raw: raw.into_boxed_slice(),
+        enriched: OnceLock::new(),
+    });
+    let canonical = {
+        let mut guard = lock_write_map(cache);
+        Arc::clone(guard.entry(tree_oid).or_insert_with(|| Arc::clone(&built)))
+    };
+    Ok(canonical)
+}
+
+/// Computes the blob facts of one directory from its shallow `raw` list, one
+/// slot per `raw` entry in the same order. Blob sizes and symlink targets are
+/// memoised within the directory, so a blob oid repeated by several entries is
+/// read once (and the template cache makes the whole enrichment once per
+/// `tree_oid`).
+fn enrich_entries(repo: &Repository, raw: &[TemplateEntry]) -> Result<Enriched, Error> {
+    let mut sizes = Vec::with_capacity(raw.len());
+    let mut blob_sizes: HashMap<ObjectId, u64> = HashMap::new();
+    let mut symlink_lens: HashMap<ObjectId, Option<u64>> = HashMap::new();
+    for entry in raw {
+        match &entry.body {
+            TemplateBody::Dir(_) => sizes.push(Some(DIR_SIZE)),
+            TemplateBody::Blob(oid) => match entry.kind {
+                NodeKind::File => {
+                    let size = match blob_sizes.get(oid) {
+                        Some(size) => *size,
+                        None => {
+                            let size = repo.blob_size(*oid).map_err(git_error)?;
+                            blob_sizes.insert(*oid, size);
+                            size
+                        }
+                    };
+                    sizes.push(Some(size));
                 }
-            }
-            EntryKind::Gitlink => {}
+                NodeKind::Symlink => {
+                    let len = match symlink_lens.get(oid) {
+                        Some(len) => *len,
+                        None => {
+                            let len = symlink_target_len(repo, *oid)?;
+                            symlink_lens.insert(*oid, len);
+                            len
+                        }
+                    };
+                    sizes.push(len);
+                }
+                NodeKind::Dir => unreachable!("dir template entry has a blob body"),
+            },
         }
     }
+    Ok(Enriched {
+        sizes: sizes.into_boxed_slice(),
+    })
 }
 
 /// Length of a usable symlink target, or `None` when the symlink cannot be
@@ -203,7 +224,15 @@ fn usable_entry_name(entry: &TreeEntry) -> Option<&str> {
     Some(name)
 }
 
-/// Computes a directory's `version` from its child names and child versions.
+/// Version of a git directory: a hash of its `tree` object id. Git's tree id
+/// already commits to the full recursive contents of the directory, so a
+/// directory's version changes iff its child set or any nested content changes.
+pub(super) fn tree_version(tree_oid: ObjectId) -> u64 {
+    oid_change(&tree_oid)
+}
+
+/// Computes a synthetic namespace directory's `version` from its child names
+/// and child versions.
 pub(super) fn dir_version<'a>(children: impl Iterator<Item = (&'a str, u64)>) -> u64 {
     let mut hash = mix(FNV_OFFSET, b"gitmnt-dir-version");
     for (name, child_version) in children {

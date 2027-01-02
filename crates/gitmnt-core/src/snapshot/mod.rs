@@ -10,11 +10,15 @@
 //! /rev/<sha>/…         any commit; the directory does not list but does resolve
 //! ```
 //!
-//! Tree structure is shared by git object id: every unique `tree` object is
-//! expanded once into an immutable `TreeTemplate` (`Arc`-shared between all
-//! refs and paths that reference it), and per-path nodes are thin records that
-//! reference a template and carry only path-, ref- and generation-specific
-//! state (`NodeId`, `parent`, `mtime`, `version`). Blobs are read on demand.
+//! Tree structure is shared by git object id: each git `tree` object is parsed
+//! lazily and shallowly (one tree object per template, never recursively) into
+//! an immutable `TreeTemplate` shared between all refs and paths that reference
+//! it. Per-path nodes are thin records carrying only path-, ref- and
+//! generation-specific state (`NodeId`, `parent`, `mtime`, `version`) plus a
+//! `tree_oid`. Opening a snapshot reads no tree objects at all; a directory's
+//! template is loaded on first access, and file sizes / symlink target checks
+//! for a directory are computed once on its first `lookup`/`readdir` and then
+//! materialised into thin children. Blobs are read on demand.
 //!
 //! A snapshot is immutable within a generation; generations are ordered and a
 //! new generation is published with a single pointer store while older
@@ -22,9 +26,9 @@
 //! their nodes. A `NodeId` is never reused for different content, within or
 //! across generations.
 //!
-//! Both traversals — template building and namespace construction — are
-//! iterative: a hostile repository can nest directories deeply, so recursion
-//! depth never depends on repository content.
+//! Namespace construction is iterative and template building reads one `tree`
+//! object without recursing, so a hostile repository can nest directories
+//! deeply while recursion depth never depends on repository content.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -58,7 +62,7 @@ use model::{
 };
 use namespace::{NamespaceBuilder, build_remotes_delta};
 use slab::{Generation, NodeSlab};
-use template::{TreeTemplate, mix, oid_change, tree_template};
+use template::{Enriched, TreeTemplate, mix, oid_change, tree_template, tree_version};
 
 /// POSIX mode of a directory: `rwxr-xr-x`.
 const DIR_MODE: u32 = 0o040_755;
@@ -104,9 +108,10 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// A read-only snapshot of a git repository, exposed as a [`Vfs`].
 ///
-/// Opening a snapshot pins refs and builds shared tree templates and thin
-/// namespace/ref-root nodes; thin per-path nodes inside trees are materialised
-/// from their in-memory templates on first access without reading git objects.
+/// Opening a snapshot pins refs and builds only thin namespace and ref-root
+/// nodes (without reading any git tree objects); a git tree's shallow template
+/// is loaded on first access to its directory and its children are materialised
+/// from that template on first `lookup`/`readdir`.
 /// Every [`Vfs`] method pins one current generation for its node lookups, so a
 /// single call never mixes nodes from two generations.
 pub struct Snapshot {
@@ -136,14 +141,16 @@ impl Snapshot {
     /// Opens the repository at `path` and pins its refs.
     ///
     /// A ref that cannot be represented is skipped rather than failing the
-    /// whole open. A pinned tree that cannot be read fails the open.
+    /// whole open. Git trees are read lazily, never during open.
     ///
     /// # Errors
     ///
     /// Fails with [`Error::NotFound`] when `path` does not exist, with
     /// [`Error::NotSupported`] when the repository hashes objects with anything
     /// but SHA-1, and with [`Error::Io`] when the path is not a readable git
-    /// repository or a tree of a pinned ref cannot be read.
+    /// repository. No git tree is read, so a missing or damaged `tree` object
+    /// does not fail the open: it surfaces later as [`Error::Io`] from the
+    /// first operation that needs that directory's tree.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         check_repo_path(path)?;
@@ -164,8 +171,8 @@ impl Snapshot {
         let mtime = snapshot_time(&commits);
 
         let templates: RwLock<HashMap<ObjectId, Arc<TreeTemplate>>> = RwLock::new(HashMap::new());
-        let mut builder = NamespaceBuilder::new(&templates);
-        builder.build_namespace(&repo, &refs, &commits, mtime)?;
+        let mut builder = NamespaceBuilder::new();
+        builder.build_namespace(&refs, &commits, mtime)?;
         let rev_dir = builder.rev_dir();
         let remotes_dir = builder.remotes_dir();
         builder.finalize_namespace();
@@ -210,8 +217,10 @@ impl Snapshot {
     /// Fails with [`Error::NotFound`] when `path` does not exist or `commit` is
     /// not a commit in the repository, with [`Error::NotSupported`] when the
     /// repository hashes objects with anything but SHA-1, and with
-    /// [`Error::Io`] when `path` is not a readable git repository or the tree
-    /// of `commit` cannot be read.
+    /// [`Error::Io`] when `path` is not a readable git repository. The tree of
+    /// `commit` is read lazily on first access, so a missing or damaged root
+    /// `tree` object does not fail the open: it surfaces later as [`Error::Io`]
+    /// from the first operation that needs it.
     pub fn open_rev(path: impl AsRef<Path>, commit: ObjectId) -> Result<Self, Error> {
         let path = path.as_ref();
         check_repo_path(path)?;
@@ -227,13 +236,12 @@ impl Snapshot {
         };
 
         let templates: RwLock<HashMap<ObjectId, Arc<TreeTemplate>>> = RwLock::new(HashMap::new());
-        let tree = tree_template(&repo, commit.tree, &templates)?;
         let root = Arc::new(Node {
             id: ROOT,
             parent: None,
             mtime,
-            version: tree.version,
-            body: NodeBody::TreeDir(TreeDirBody::new(tree, 0)),
+            version: tree_version(commit.tree),
+            body: NodeBody::TreeDir(TreeDirBody::new(commit.tree, 0)),
         });
         let mut delta = HashMap::new();
         delta.insert(ROOT, root);
@@ -311,14 +319,9 @@ impl Snapshot {
         }
 
         let current = self.generation.load_full();
-        let delta = build_remotes_delta(
-            self.remotes_dir,
-            &current,
-            &repo,
-            &refs,
-            &self.templates,
-            &|| self.alloc_id(),
-        )?;
+        let delta = build_remotes_delta(self.remotes_dir, &current, &repo, &refs, &|| {
+            self.alloc_id()
+        })?;
         self.repo.store(Arc::new(repo));
         self.install_generation(delta);
         *self
@@ -496,11 +499,56 @@ impl Snapshot {
         tree_template(&repo, tree_oid, &self.templates)
     }
 
-    /// Children of a `TreeDir` node, materialised once from the in-memory
-    /// template and registered in the lock-free slab. No git object is read.
-    fn tree_children<'n>(&self, node: &'n Node, dir: &'n TreeDirBody) -> &'n TreeChildren {
-        dir.children
-            .get_or_init(|| self.materialize_children(node.id, node.mtime, dir))
+    /// Link count of a `TreeDir` node, computed once from the child directory
+    /// names of its shallow template (without reading child trees or blobs).
+    fn tree_nlink(&self, dir: &TreeDirBody) -> Result<u32, Error> {
+        if let Some(nlink) = dir.nlink.get() {
+            return Ok(*nlink);
+        }
+        let template = self.template(dir.tree_oid)?;
+        let nlink = template.nlink_at(dir.path_len);
+        let _ = dir.nlink.set(nlink);
+        Ok(*dir.nlink.get().expect("nlink just initialized"))
+    }
+
+    /// `Attr` of a node; fills `TreeDir` link counts before formatting.
+    fn node_attr(&self, node: &Node) -> Result<Attr, Error> {
+        let (kind, size, mode, nlink) = match &node.body {
+            NodeBody::NsDir(d) => (NodeKind::Dir, DIR_SIZE, DIR_MODE, d.nlink),
+            NodeBody::TreeDir(d) => (NodeKind::Dir, DIR_SIZE, DIR_MODE, self.tree_nlink(d)?),
+            NodeBody::Blob {
+                size, kind, mode, ..
+            } => (*kind, *size, *mode, 1),
+        };
+        Ok(Attr {
+            kind,
+            size,
+            mode,
+            nlink,
+            uid: self.uid,
+            gid: self.gid,
+            mtime: node.mtime,
+            change: node.version,
+        })
+    }
+
+    /// Children of a `TreeDir` node, materialised once per directory instance
+    /// from its shared shallow template (loaded lazily on first access). The
+    /// first materialisation reads blob sizes and symlink targets of this one
+    /// directory only; subsequent calls hit `OnceLock` without touching git.
+    fn tree_children<'n>(
+        &self,
+        node: &'n Node,
+        dir: &'n TreeDirBody,
+    ) -> Result<&'n TreeChildren, Error> {
+        if dir.children.get().is_none() {
+            let template = self.template(dir.tree_oid)?;
+            let repo = self.repo.load_full();
+            let enriched = template.enriched(&repo)?;
+            let built = self.materialize_children(node.id, node.mtime, dir, &template, enriched);
+            let _ = dir.children.set(built);
+        }
+        Ok(dir.children.get().expect("children just initialized"))
     }
 
     fn materialize_children(
@@ -508,21 +556,23 @@ impl Snapshot {
         dir_id: NodeId,
         mtime: Timestamp,
         dir: &TreeDirBody,
+        template: &TreeTemplate,
+        enriched: &Enriched,
     ) -> TreeChildren {
-        let mut entries = Vec::with_capacity(dir.template.entries.len());
-        for entry in &dir.template.entries {
+        let mut entries = Vec::with_capacity(template.raw.len());
+        for (entry, size) in template.listed(enriched) {
             let child_path_len = child_path_len(dir.path_len, &entry.name);
             if child_path_len > MAX_PATH_BYTES {
                 continue;
             }
             let id = self.alloc_id();
             let body = match &entry.body {
-                TemplateBody::Dir(template) => {
-                    NodeBody::TreeDir(TreeDirBody::new(Arc::clone(template), child_path_len))
+                TemplateBody::Dir(tree_oid) => {
+                    NodeBody::TreeDir(TreeDirBody::new(*tree_oid, child_path_len))
                 }
                 TemplateBody::Blob(oid) => NodeBody::Blob {
                     oid: *oid,
-                    size: entry.size,
+                    size,
                     kind: entry.kind,
                     mode: entry.mode,
                 },
@@ -575,7 +625,7 @@ impl Snapshot {
                 Err(Error::NotFound)
             }
             NodeBody::TreeDir(d) => {
-                let children = self.tree_children(&node, d);
+                let children = self.tree_children(&node, d)?;
                 children
                     .entries
                     .binary_search_by(|c| c.name.as_bytes().cmp(name.as_bytes()))
@@ -600,9 +650,8 @@ impl Snapshot {
         generation: Option<&Arc<Generation>>,
         node: NodeId,
     ) -> Result<Attr, Error> {
-        self.get_node_in(generation, node)
-            .map(|node| node.attr(self.uid, self.gid))
-            .ok_or(Error::Stale)
+        let node = self.get_node_in(generation, node).ok_or(Error::Stale)?;
+        self.node_attr(&node)
     }
 
     fn readdir_in(
@@ -621,7 +670,7 @@ impl Snapshot {
         }
         let children: &[DirChild] = match &node.body {
             NodeBody::NsDir(d) => &d.children,
-            NodeBody::TreeDir(d) => &self.tree_children(&node, d).entries,
+            NodeBody::TreeDir(d) => &self.tree_children(&node, d)?.entries,
             NodeBody::Blob { .. } => return Err(Error::NotDir),
         };
         let start = match after {
@@ -629,7 +678,7 @@ impl Snapshot {
             None => 0,
         };
         let is_ns = matches!(node.body, NodeBody::NsDir(_));
-        Ok(children
+        children
             .iter()
             .skip(start)
             .take(limit)
@@ -640,13 +689,13 @@ impl Snapshot {
                 } else {
                     Arc::clone(&child.node)
                 };
-                DirEntry {
+                Ok(DirEntry {
                     name: child.name.to_string(),
                     id: child_node.id,
-                    attr: child_node.attr(self.uid, self.gid),
-                }
+                    attr: self.node_attr(&child_node)?,
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// The content of the blob `oid`, served from the cache when it is there.
@@ -732,7 +781,6 @@ impl Snapshot {
             return Ok(id);
         }
         let commit = self.repo.load().commit(oid).map_err(rev_error)?;
-        let template = self.template(commit.tree)?;
         let mtime = Timestamp {
             secs: commit.time_secs,
             nanos: 0,
@@ -747,8 +795,8 @@ impl Snapshot {
             id,
             parent: Some(self.rev_dir),
             mtime,
-            version: template.version,
-            body: NodeBody::TreeDir(TreeDirBody::new(template, "/rev/".len() + name.len())),
+            version: tree_version(commit.tree),
+            body: NodeBody::TreeDir(TreeDirBody::new(commit.tree, "/rev/".len() + name.len())),
         });
         self.materialized.insert(id, Arc::clone(&root));
         self.node_count.fetch_add(1, Ordering::Relaxed);
