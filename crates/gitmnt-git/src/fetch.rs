@@ -102,7 +102,10 @@ pub fn fetch_remote_branches(
     remote_hint: Option<&str>,
     budget: Duration,
 ) -> Result<String, Error> {
-    let repo = gix::open(repo_path).map_err(backend)?;
+    let mut repo = gix::open(repo_path).map_err(backend)?;
+    // Ref updates write reflogs and need a committer identity; git config may
+    // omit user.name/user.email (bare clones on servers, fresh CI runners).
+    repo.committer_or_set_generic_fallback().map_err(backend)?;
     let name = fetch_remote_name(&repo, remote_hint)?;
 
     let configured = repo
