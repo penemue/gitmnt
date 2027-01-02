@@ -258,6 +258,22 @@ pub trait Vfs: Send + Sync {
     fn dir_version(&self, _dir: NodeId) -> Option<u64> {
         None
     }
+
+    /// Pins the generation current right now for the whole duration of one
+    /// multi-step client request (for example one NFS `COMPOUND` carrying
+    /// several `LOOKUP` or `READDIR` operations).
+    ///
+    /// Every method on the returned [`Vfs`] reads that single generation: a
+    /// concurrent generation swap never mixes two generations inside one
+    /// listing, and handles issued from it stay resolvable. The default
+    /// implementation returns `None`, which tells the caller to use the
+    /// filesystem itself (correct for filesystems without live swaps): `None`
+    /// means "call the receiver's own `Vfs` methods directly", so an already
+    /// pinned view must override this method and return `Some` of a view on
+    /// that same generation, never inherit the `None` default.
+    fn generation_view(&self) -> Option<std::sync::Arc<dyn Vfs>> {
+        None
+    }
 }
 
 #[cfg(test)]

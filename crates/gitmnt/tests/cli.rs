@@ -81,6 +81,7 @@ fn help_exits_zero_with_usage_and_options() {
         assert!(stdout.contains("<REPO>"));
         assert!(stdout.contains("<MOUNTPOINT>"));
         assert!(stdout.contains("--rev"));
+        assert!(stdout.contains("--no-fetch"));
         assert!(stdout.contains("unmount"));
         assert!(stdout.contains("--version"));
         assert!(out.stderr.is_empty());
@@ -119,6 +120,7 @@ fn bad_arguments_exit_two_with_stderr_usage() {
         &["--rev", "", "/r", "/m"],
         &["--rev=", "/r", "/m"],
         &["--rev", "a", "--rev", "b", "/r", "/m"],
+        &["--no-fetch=true", "/r", "/m"],
         &["unmount"],
         &["unmount", "/a", "/b"],
         &["unmount", "--bogus"],

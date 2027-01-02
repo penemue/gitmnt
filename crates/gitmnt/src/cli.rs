@@ -11,7 +11,8 @@
 //! - In general mode `-h`/`--help` and `-V`/`--version` take effect as soon as
 //!   they are encountered before `--`, even after positional arguments; an
 //!   error encountered *before* them (for example `--bogus --help`) still
-//!   fails. Options (`--rev`) may appear before, between or after positionals.
+//!   fails. Options (`--rev`, `--no-fetch`) may appear before, between or after
+//!   positionals.
 //! - `--` ends option processing: every later argument is positional.
 //! - In `unmount` mode `-h`/`--help` is honored only when encountered before
 //!   `--` and before any unknown option: `unmount --help extra` prints help,
@@ -36,6 +37,7 @@ pub(crate) enum HelpTopic {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MountArgs {
     pub rev: Option<String>,
+    pub no_fetch: bool,
     pub repo: PathBuf,
     pub mountpoint: PathBuf,
 }
@@ -128,6 +130,7 @@ where
     }
 
     let mut rev: Option<String> = None;
+    let mut no_fetch = false;
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut options_done = false;
     let mut index = 0;
@@ -149,6 +152,11 @@ where
         }
         if arg == "-V" || arg == "--version" {
             return Ok(CliAction::Version);
+        }
+        if arg == "--no-fetch" {
+            no_fetch = true;
+            index += 1;
+            continue;
         }
         if arg == "--rev" {
             if rev.is_some() {
@@ -196,6 +204,7 @@ where
 
     Ok(CliAction::Mount(MountArgs {
         rev,
+        no_fetch,
         repo: positionals.remove(0),
         mountpoint: positionals.remove(0),
     }))
@@ -245,9 +254,9 @@ pub(crate) fn general_help() -> String {
         "gitmnt {} — mount a git repository as a read-only filesystem over NFSv4.1\n\n\
 Usage:\n  gitmnt [OPTIONS] <REPO> <MOUNTPOINT>\n  gitmnt unmount <MOUNTPOINT>\n\n\
 Arguments:\n  <REPO>        Path to the git repository\n  <MOUNTPOINT>  Directory to mount the filesystem at\n\n\
-Options:\n      --rev <REV>  Mount a single revision as the root instead of the refs namespace\n  -h, --help       Print help\n  -V, --version    Print version\n\n\
+Options:\n      --rev <REV>  Mount a single revision as the root instead of the refs namespace\n      --no-fetch   Disable background fetching of remote-tracking branches (and SIGHUP refresh); never touch refs on fetch\n  -h, --help       Print help\n  -V, --version    Print version\n\n\
 <REV> forms:\n  Branch, tag or remote name (main, v1.0.0, origin/main), namespace-qualified name\n  (heads/main, tags/v1.0.0, remotes/origin/main), full refname (refs/heads/main),\n  or a commit SHA-1 (full 40 hex digits or an unambiguous 7..40-digit prefix,\n  case-insensitive). Refs are matched before short hex prefixes; a bare short\n  name prefers heads over tags over remotes; a 40-hex SHA wins over a 40-hex ref.\n\n\
-Signals:\n  Ctrl-C (SIGINT/SIGTERM) unmounts cleanly and exits. Pressing Ctrl-C a second time\n  forces immediate exit (code 130) without waiting for unmount; recover afterwards\n  with `gitmnt unmount <MOUNTPOINT>` if needed.\n\n\
+Signals:\n  Ctrl-C (SIGINT) and SIGTERM unmount cleanly and exit. Pressing a shutdown signal\n  a second time forces immediate exit (code 130) without waiting for unmount;\n  recover afterwards with `gitmnt unmount <MOUNTPOINT>` if needed.\n  SIGHUP refreshes remote-tracking branches under /remotes in the background\n  without unmounting (no-op with --no-fetch); pinned views (--rev root, /rev/<sha>,\n  /heads, /tags) stay fixed. --rev and --no-fetch mounts never fetch.\n\n\
 Subcommands:\n  unmount  Unmount a gitmnt volume at <MOUNTPOINT> (run `gitmnt unmount --help`)\n",
         env!("CARGO_PKG_VERSION")
     )
@@ -282,8 +291,29 @@ mod tests {
     fn default_mount() {
         let m = mount(&["/repo", "/mnt"]);
         assert_eq!(m.rev, None);
+        assert!(!m.no_fetch);
         assert_eq!(m.repo, PathBuf::from("/repo"));
         assert_eq!(m.mountpoint, PathBuf::from("/mnt"));
+    }
+
+    #[test]
+    fn no_fetch_flag_positions_duplicates_and_with_rev() {
+        for args in [
+            &["--no-fetch", "/repo", "/mnt"][..],
+            &["/repo", "--no-fetch", "/mnt"],
+            &["/repo", "/mnt", "--no-fetch"],
+            &["--no-fetch", "--no-fetch", "/repo", "/mnt"],
+            &["--no-fetch", "--rev", "main", "/repo", "/mnt"],
+            &["--rev", "main", "/repo", "/mnt", "--no-fetch"],
+        ] {
+            let m = mount(args);
+            assert!(m.no_fetch, "--no-fetch not parsed in {args:?}");
+            assert_eq!(m.repo, PathBuf::from("/repo"));
+            assert_eq!(m.mountpoint, PathBuf::from("/mnt"));
+        }
+        assert!(mount(&["--rev", "main", "/repo", "/mnt", "--no-fetch"]).no_fetch);
+        let with_rev = mount(&["--no-fetch", "--rev", "main", "/repo", "/mnt"]);
+        assert_eq!(with_rev.rev.as_deref(), Some("main"));
     }
 
     #[test]
@@ -388,6 +418,7 @@ mod tests {
             parse(&["--", "--help", "/m"]),
             Ok(CliAction::Mount(MountArgs {
                 rev: None,
+                no_fetch: false,
                 repo: PathBuf::from("--help"),
                 mountpoint: PathBuf::from("/m"),
             }))
@@ -469,6 +500,7 @@ mod tests {
         let general = general_help();
         assert!(general.contains("Usage:"));
         assert!(general.contains("--rev"));
+        assert!(general.contains("--no-fetch"));
         assert!(general.contains("unmount"));
         assert!(general.contains("<REPO>"));
         assert!(unmount_help().contains("gitmnt unmount <MOUNTPOINT>"));

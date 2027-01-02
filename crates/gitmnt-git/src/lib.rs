@@ -20,6 +20,7 @@
 #![doc(test(attr(deny(warnings))))]
 
 mod error;
+mod fetch;
 mod oid;
 mod repo;
 
@@ -27,5 +28,6 @@ mod repo;
 pub mod fixture;
 
 pub use error::Error;
+pub use fetch::{DEFAULT_FETCH_BUDGET, default_fetch_remote_name, fetch_remote_branches};
 pub use oid::{OID_MAX_BYTES, ObjectId};
 pub use repo::{Blob, Commit, EntryKind, RefEntry, RefSpace, Repository, TreeEntry};

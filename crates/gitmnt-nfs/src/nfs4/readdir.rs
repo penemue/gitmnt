@@ -212,8 +212,9 @@ impl NfsServer {
         if matches!(args.cookie, 1 | 2) {
             return OpOutcome::fail(OP_READDIR, NFS4ERR_BAD_COOKIE);
         }
+        let vfs = self.vfs_for(ctx);
         // RFC 5661 §18.23.3: non-zero cookie must carry matching cookieverf.
-        let expected_verf = self.cookieverf_for(node);
+        let expected_verf = self.cookieverf_for(vfs, node);
         if args.cookie != 0 && args.cookieverf != expected_verf {
             return OpOutcome::fail(OP_READDIR, NFS4ERR_NOT_SAME);
         }
@@ -226,7 +227,8 @@ impl NfsServer {
             return OpOutcome::fail(OP_READDIR, NFS4ERR_TOOSMALL);
         }
 
-        self.readdir_page(
+        self.readdir_page_in(
+            vfs,
             node,
             &args,
             max_resok,
@@ -239,6 +241,7 @@ impl NfsServer {
     /// fits in memory, otherwise via the memory-bounded streaming cursor.
     /// `max_listing_charge` is parameterized for unit tests; production callers
     /// pass `READDIR_CACHE_MAX_BYTES`.
+    #[cfg(test)]
     fn readdir_page(
         &self,
         node: NodeId,
@@ -247,11 +250,30 @@ impl NfsServer {
         expected_verf: [u8; 8],
         max_listing_charge: usize,
     ) -> OpOutcome {
-        match self.cached_listing(node, expected_verf, max_listing_charge) {
+        self.readdir_page_in(
+            self.vfs.as_ref(),
+            node,
+            args,
+            max_resok,
+            expected_verf,
+            max_listing_charge,
+        )
+    }
+
+    fn readdir_page_in(
+        &self,
+        vfs: &dyn Vfs,
+        node: NodeId,
+        args: &ReaddirArgs,
+        max_resok: usize,
+        expected_verf: [u8; 8],
+        max_listing_charge: usize,
+    ) -> OpOutcome {
+        match self.cached_listing(vfs, node, expected_verf, max_listing_charge) {
             Ok(Some(listing)) => {
-                self.readdir_from_slice(&listing.entries, args, max_resok, expected_verf)
+                self.readdir_from_slice(vfs, &listing.entries, args, max_resok, expected_verf)
             }
-            Ok(None) => self.readdir_streaming(node, args, max_resok, expected_verf),
+            Ok(None) => self.readdir_streaming(vfs, node, args, max_resok, expected_verf),
             Err(e) => OpOutcome::fail(OP_READDIR, vfs_status(e)),
         }
     }
@@ -268,6 +290,7 @@ impl NfsServer {
     /// Never holds the cache lock across a `Vfs::readdir` call.
     fn cached_listing(
         &self,
+        vfs: &dyn Vfs,
         dir: NodeId,
         cookieverf: [u8; 8],
         max_listing_charge: usize,
@@ -281,7 +304,7 @@ impl NfsServer {
         let mut after: Option<String> = None;
         let mut charge = READDIR_CACHE_MIN_CHARGE;
         loop {
-            let chunk = self.vfs.readdir(dir, after.as_deref(), READDIR_CHUNK)?;
+            let chunk = vfs.readdir(dir, after.as_deref(), READDIR_CHUNK)?;
             let Some(last) = chunk.last() else {
                 break;
             };
@@ -336,6 +359,7 @@ impl NfsServer {
     /// entry index `c - 2`; out-of-range cookies yield an empty EOF page.
     fn readdir_from_slice(
         &self,
+        vfs: &dyn Vfs,
         entries: &[DirEntry],
         args: &ReaddirArgs,
         max_resok: usize,
@@ -352,7 +376,7 @@ impl NfsServer {
         let start = usize::try_from(start_u64)
             .unwrap_or(usize::MAX)
             .min(entries.len());
-        let st = self.vfs.statfs();
+        let st = vfs.statfs();
         let mut page = ReaddirPage::new(args, max_resok);
 
         for (offset, entry) in entries[start..].iter().enumerate() {
@@ -372,12 +396,13 @@ impl NfsServer {
     /// Uses the same monotonic `index + 3` cookies without an index scan limit.
     fn readdir_streaming(
         &self,
+        vfs: &dyn Vfs,
         node: NodeId,
         args: &ReaddirArgs,
         max_resok: usize,
         expected_verf: [u8; 8],
     ) -> OpOutcome {
-        let mut cursor = EntryCursor::new(self.vfs.as_ref(), node);
+        let mut cursor = EntryCursor::new(vfs, node);
         let mut skipped = 0u64;
         if args.cookie >= 3 {
             let skip_target = args.cookie - 2;
@@ -390,7 +415,7 @@ impl NfsServer {
             }
         }
 
-        let st = self.vfs.statfs();
+        let st = vfs.statfs();
         let mut page = ReaddirPage::new(args, max_resok);
         loop {
             // Peek without consuming so a budget-rejected entry stays in

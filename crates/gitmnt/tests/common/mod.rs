@@ -2,8 +2,14 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::fs;
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use gitmnt_git::fixture::{
     BRANCH_ONLY_FILE, Fixture, HELLO_CONTENT, HELLO_FILE, SECOND_FILE, SYMLINK,
@@ -192,7 +198,7 @@ impl Client {
         ops
     }
 
-    fn resolve(&mut self, path: &[&str]) -> Vec<u8> {
+    pub fn resolve(&mut self, path: &[&str]) -> Vec<u8> {
         let mut tail: Vec<(u32, Vec<u8>)> = Vec::new();
         for name in path {
             let mut e = Encoder::new();
@@ -251,7 +257,7 @@ impl Client {
         names
     }
 
-    fn read_file(&mut self, fh: &[u8]) -> Vec<u8> {
+    pub fn read_file(&mut self, fh: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut offset = 0u64;
         loop {
@@ -290,6 +296,56 @@ impl Client {
 
     fn readdir_names(&mut self, fh: &[u8]) -> Vec<String> {
         self.readdir_all(fh).into_iter().collect()
+    }
+
+    /// Resolves `path` without panicking when a component does not exist.
+    pub fn try_resolve(&mut self, path: &[&str]) -> Option<Vec<u8>> {
+        let mut tail: Vec<(u32, Vec<u8>)> = Vec::new();
+        for name in path {
+            let mut e = Encoder::new();
+            e.bytes(name.as_bytes());
+            tail.push((OP_LOOKUP, e.into_bytes()));
+        }
+        tail.push((OP_GETFH, Vec::new()));
+        let res = self.compound(Client::with_ops(None, tail));
+        match res.last() {
+            Some((op, NFS4_OK, Resp::Fh(fh))) if *op == OP_GETFH => Some(fh.clone()),
+            _ => None,
+        }
+    }
+
+    /// One raw `READDIR` request: returns `(status, cookieverf, entry_names, eof)`.
+    pub fn readdir_once(
+        &mut self,
+        fh: &[u8],
+        cookie: u64,
+        verf: [u8; 8],
+        maxcount: u32,
+    ) -> (u32, [u8; 8], Vec<String>, bool) {
+        let mut args = Encoder::new();
+        args.u64(cookie);
+        args.fixed(&verf);
+        args.u32(64);
+        args.u32(maxcount);
+        args.array_len(0);
+        let res = self.compound(Client::with_ops(
+            Some(fh),
+            vec![(OP_READDIR, args.into_bytes())],
+        ));
+        let (status, resp) = (nth_res(&res, 1).1, &nth_res(&res, 1).2);
+        match resp {
+            Resp::Dir {
+                verf: page_verf,
+                entries,
+                eof,
+            } => (
+                status,
+                *page_verf,
+                entries.iter().map(|(_, n)| n.clone()).collect(),
+                *eof,
+            ),
+            _ => (status, [0u8; 8], Vec::new(), false),
+        }
     }
 
     pub fn assert_getattr_ok(&mut self, fh: &[u8]) {
@@ -387,4 +443,167 @@ pub fn assert_live_server_matches_git(port: u16, fx: &Fixture) {
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let mut c = Client::connect(addr);
     run_checks(&mut c, fx);
+}
+
+pub fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = gitmnt_git::fixture::git_command(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Local `git-daemon` spawned from the real binary (`git --exec-path`), not the
+/// `git daemon` wrapper that forks a child and leaks orphans holding pipes.
+pub struct GitDaemon {
+    child: Child,
+    pub port: u16,
+}
+
+impl GitDaemon {
+    pub fn start(base_dir: &Path) -> Self {
+        let exec_out = Command::new("git")
+            .arg("--exec-path")
+            .output()
+            .expect("git --exec-path");
+        let exec_path = PathBuf::from(String::from_utf8(exec_out.stdout).unwrap().trim());
+        let daemon_bin = exec_path.join("git-daemon");
+        assert!(daemon_bin.is_file(), "git-daemon missing at {daemon_bin:?}");
+
+        // Bind-drop leaves a TOCTOU window before git-daemon binds the port;
+        // retry on a fresh port whenever git-daemon loses the race or is slow.
+        for _attempt in 0..10 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+
+            let mut child = Command::new(&daemon_bin)
+                .args([
+                    "--export-all",
+                    "--reuseaddr",
+                    "--listen=127.0.0.1",
+                    &format!("--port={port}"),
+                    &format!("--base-path={}", base_dir.display()),
+                ])
+                .current_dir(base_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn git-daemon");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut ready = false;
+            while Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                if TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], port)),
+                    Duration::from_millis(50),
+                )
+                .is_ok()
+                {
+                    ready = true;
+                    break;
+                }
+                thread::park_timeout(Duration::from_millis(25));
+            }
+            if ready {
+                return Self { child, port };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        panic!(
+            "git-daemon did not listen within 10 attempts under {}",
+            base_dir.display()
+        );
+    }
+}
+
+impl Drop for GitDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// TCP server on loopback that accepts connections and never answers on them,
+/// simulating a stalled git remote. Drop stops the listener thread and closes
+/// every accepted socket.
+pub struct SilentGitServer {
+    pub port: u16,
+    stop_tx: Option<mpsc::Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl SilentGitServer {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let mut streams: Vec<TcpStream> = Vec::new();
+            loop {
+                match stop_rx.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(true).unwrap();
+                            streams.push(stream);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => return,
+                    }
+                }
+                let mut buf = [0u8; 4096];
+                for stream in &mut streams {
+                    let _ = stream.read(&mut buf);
+                }
+                let _ = stop_rx.recv_timeout(Duration::from_millis(25));
+            }
+        });
+        Self {
+            port,
+            stop_tx: Some(stop_tx),
+            handle: Some(handle),
+        }
+    }
+
+    pub fn url(&self, repo_name: &str) -> String {
+        format!("git://127.0.0.1:{}/{repo_name}", self.port)
+    }
+
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SilentGitServer {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+pub fn remove_dir_all(path: &Path) {
+    let _ = fs::remove_dir_all(path);
 }

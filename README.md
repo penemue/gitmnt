@@ -29,9 +29,11 @@ Namespace layout:
 
 `--rev <REV>` accepts a branch, tag or remote name (`main`, `v1.0.0`, `origin/main`), a namespace-qualified or full refname (`heads/main`, `refs/heads/main`), or a commit SHA-1 (40 hex digits or an unambiguous 7–40-digit prefix, case-insensitive). Precedence: full 40-hex commit SHA, then exact ref, then bare name (heads > tags > remotes), then unambiguous hex prefix. `HEAD` and revision expressions such as `HEAD~1` are not resolved.
 
-Only git objects are read, so a working tree is not required: a bare clone (`git clone --bare <url> <dir>`) mounts the same way. A bare clone carries branches and tags only — it creates no remote-tracking refs, so `<mnt>/remotes/` stays empty and names like `origin/main` resolve only in a regular clone.
+Only git objects are read, so a working tree is not required: a bare clone (`git clone --bare <url> <dir>`) mounts the same way. A bare clone creates no remote-tracking refs of its own, so `<mnt>/remotes/` starts empty; if it has a configured `origin` (or only/default) fetch remote, the background fetch populates `<mnt>/remotes/<remote>/...`, while a bare repository without a configured remote (such as `git init --bare`) keeps `<mnt>/remotes/` empty.
 
-The server runs inside the `gitmnt` process and unmounts cleanly on `SIGINT` (`Ctrl-C`), `SIGTERM` or `SIGHUP`. A second signal forces exit (code 130) without unmounting; recover a leftover mount with `gitmnt unmount <MOUNTPOINT>` (or `diskutil unmount force <MOUNTPOINT>`).
+Without `--rev`, when a fetch remote is configured, the server fetches the `origin` remote (or the only/default remote) in the background on start and updates `<mnt>/remotes` in place when remote branches change; local branches and tags are never fetched or moved. Default background fetch writes git objects and updates `refs/remotes/*`, pruning tracking refs for branches deleted on the remote (`remote.<name>.prune=false` or `fetch.prune=false` disables pruning); pass `--no-fetch` to disable background fetch and `SIGHUP` refresh entirely so the mount never touches repository refs. If no remote is configured, background fetch is skipped entirely (and `SIGHUP` does not fetch). The ~10 s budget bounds `git://` and HTTP(S) connect/stall limits, not external `ssh` (`ssh://`), which may run past it in the background. Fetch failures leave mount and local content unaffected and print a stderr warning; shutdown never waits on a stuck fetch.
+
+The server runs inside the `gitmnt` process and unmounts cleanly on `SIGINT` (`Ctrl-C`) or `SIGTERM`. A second shutdown signal forces exit (code 130) without unmounting; recover a leftover mount with `gitmnt unmount <MOUNTPOINT>` (or `diskutil unmount force <MOUNTPOINT>`). `SIGHUP` refreshes `<mnt>/remotes` on demand without unmounting (a no-op with `--no-fetch`).
 
 ## Mount path and macOS privacy (TCC)
 
@@ -58,11 +60,11 @@ One server and one snapshot stay behind one live NetFS mount for the whole run. 
 
 | Metric | Measured (1 run) |
 |---|---|
-| Snapshot `open_rev` | 2,751.3 ms |
-| NetFS mount (user-space, loopback) | 64.84 ms |
-| Walk of 374,316 entries (first / second pass) | 50,325.0 / 49,248.1 ms |
-| `stat` latency (p50 / p95 / p99) | 0.058 / 0.075 / 0.125 ms |
-| `READ` latency (p50 / p95 / p99) | 0.066 / 0.140 / 1.000 ms |
-| RSS after open / after mount / after walks | 646.45 / 647.50 / 714.23–724.92 MiB |
+| Snapshot `open_rev` | 1,999.7 ms |
+| NetFS mount (user-space, loopback) | 72.85 ms |
+| Walk of 374,316 entries (first / second pass) | 48,749.6 / 47,707.7 ms |
+| `stat` latency (p50 / p95 / p99) | 0.056 / 0.069 / 0.121 ms |
+| `READ` latency (p50 / p95 / p99) | 0.061 / 0.134 / 1.006 ms |
+| RSS after open / after mount / after walks | 648.78 / 649.42 / 726.20–730.22 MiB |
 
-`Snapshot open_rev` is page-cache-sensitive: the first open in a fresh process takes ~2.6–2.8 s, while a warm repeat takes ~0.7–0.9 s; RSS after open is the same (~646–649 MiB).
+`Snapshot open_rev` is page-cache-sensitive (~0.7–2.8 s depending on OS cache warmth); RSS after open stays ~646–649 MiB.

@@ -11,7 +11,7 @@
 //! ```
 //!
 //! Tree structure is shared by git object id: every unique `tree` object is
-//! expanded once into an immutable [`TreeTemplate`] (`Arc`-shared between all
+//! expanded once into an immutable `TreeTemplate` (`Arc`-shared between all
 //! refs and paths that reference it), and per-path nodes are thin records that
 //! reference a template and carry only path-, ref- and generation-specific
 //! state (`NodeId`, `parent`, `mtime`, `version`). Blobs are read on demand.
@@ -26,15 +26,16 @@
 //! iterative: a hostile repository can nest directories deeply, so recursion
 //! depth never depends on repository content.
 
-#[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 
 use arc_swap::ArcSwap;
-use gitmnt_git::{Blob, Commit, ObjectId, RefEntry, Repository};
+use gitmnt_git::{Blob, Commit, ObjectId, RefEntry, RefSpace, Repository};
 
 use crate::{Attr, DirEntry, Error, NAME_MAX, NodeId, NodeKind, ROOT, StatFs, Timestamp, Vfs};
 
@@ -48,12 +49,14 @@ mod template;
 mod model_tests;
 #[cfg(test)]
 mod parent_tests;
+#[cfg(test)]
+mod refresh_tests;
 
 use blob_cache::BlobCache;
 use model::{
     DirChild, Node, NodeBody, Ns, TemplateBody, TreeChildren, TreeDirBody, child_path_len,
 };
-use namespace::NamespaceBuilder;
+use namespace::{NamespaceBuilder, build_remotes_delta};
 use slab::{Generation, NodeSlab};
 use template::{TreeTemplate, mix, oid_change, tree_template};
 
@@ -74,15 +77,12 @@ const REPORTED_CAPACITY: u64 = 1 << 40;
 /// Longest path of a node built from a git tree, in bytes.
 const MAX_PATH_BYTES: usize = 1024;
 /// Maximum number of generations linked through `prev`, current included.
-// Used by model tests until namespace hot-swap (#3) publishes overlays in production.
-#[cfg(test)]
 const MAX_GENERATION_DEPTH: usize = 3;
 /// Base-2 logarithm of the number of node slots in one slab segment.
 const SLAB_SEGMENT_BITS: u32 = 13;
 /// Number of node slots in one slab segment.
 const SLAB_SEGMENT_SIZE: u64 = 1 << SLAB_SEGMENT_BITS;
 /// Slab slots inspected for unreferenced entries per published generation.
-#[cfg(test)]
 const REAP_SLOTS_PER_GENERATION: usize = 4096;
 /// Additional slab slots inspected per materialised child after building a directory.
 const REAP_SLOTS_PER_CHILD: usize = 2;
@@ -110,11 +110,13 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Every [`Vfs`] method pins one current generation for its node lookups, so a
 /// single call never mixes nodes from two generations.
 pub struct Snapshot {
-    repo: Repository,
+    repo: ArcSwap<Repository>,
     epoch: u64,
     uid: u32,
     gid: u32,
     rev_dir: NodeId,
+    remotes_dir: NodeId,
+    has_remotes_ns: bool,
     generation: ArcSwap<Generation>,
     materialized: NodeSlab,
     next_id: AtomicU64,
@@ -125,6 +127,9 @@ pub struct Snapshot {
     /// materialised `TreeChildren`) stay alive and never get reaped.
     rev_roots: RwLock<HashMap<ObjectId, Arc<Node>>>,
     blobs: Mutex<BlobCache>,
+    remotes_tips: Mutex<HashMap<Vec<u8>, ObjectId>>,
+    remotes_refresh_lock: Mutex<()>,
+    self_ref: OnceLock<Weak<Snapshot>>,
 }
 
 impl Snapshot {
@@ -162,17 +167,25 @@ impl Snapshot {
         let mut builder = NamespaceBuilder::new(&templates);
         builder.build_namespace(&repo, &refs, &commits, mtime)?;
         let rev_dir = builder.rev_dir();
+        let remotes_dir = builder.remotes_dir();
         builder.finalize_namespace();
         let next_id = builder.next_id;
         let out_nodes = builder.out_nodes;
         let node_count = out_nodes.len() as u64;
+        let remotes_tips: HashMap<Vec<u8>, ObjectId> = refs
+            .iter()
+            .filter(|entry| entry.space == RefSpace::Remotes)
+            .map(|entry| (entry.name.clone(), entry.commit))
+            .collect();
 
         Ok(Self {
-            repo,
+            repo: ArcSwap::new(Arc::new(repo)),
             epoch,
             uid,
             gid,
             rev_dir,
+            remotes_dir,
+            has_remotes_ns: true,
             generation: ArcSwap::new(Arc::new(Generation {
                 prev: None,
                 delta: out_nodes,
@@ -183,6 +196,9 @@ impl Snapshot {
             templates,
             rev_roots: RwLock::new(HashMap::new()),
             blobs: Mutex::new(BlobCache::new()),
+            remotes_tips: Mutex::new(remotes_tips),
+            remotes_refresh_lock: Mutex::new(()),
+            self_ref: OnceLock::new(),
         })
     }
 
@@ -223,11 +239,13 @@ impl Snapshot {
         delta.insert(ROOT, root);
 
         Ok(Self {
-            repo,
+            repo: ArcSwap::new(Arc::new(repo)),
             epoch: oid_change(&commit.id),
             uid,
             gid,
             rev_dir: ROOT,
+            remotes_dir: ROOT,
+            has_remotes_ns: false,
             generation: ArcSwap::new(Arc::new(Generation { prev: None, delta })),
             materialized: NodeSlab::new(),
             next_id: AtomicU64::new(1),
@@ -235,6 +253,9 @@ impl Snapshot {
             templates,
             rev_roots: RwLock::new(HashMap::new()),
             blobs: Mutex::new(BlobCache::new()),
+            remotes_tips: Mutex::new(HashMap::new()),
+            remotes_refresh_lock: Mutex::new(()),
+            self_ref: OnceLock::new(),
         })
     }
 
@@ -242,6 +263,69 @@ impl Snapshot {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Binds the `Arc<Snapshot>` that owns this snapshot so [`Vfs::generation_view`]
+    /// can hand out pinned generation handles. Called once by the mount owner
+    /// before serving requests; idempotent.
+    pub fn bind_arc(self: &Arc<Self>) {
+        let _ = self.self_ref.set(Arc::downgrade(self));
+    }
+
+    /// Publishes remote-tracking refs fetched by the caller as a new generation
+    /// that replaces only `/remotes`, after storing `repo` as the repository
+    /// handle used for subsequent object database reads.
+    ///
+    /// Returns `Ok(false)` without touching the generation when the remote
+    /// tips did not change or this is a `--rev` snapshot. Older generations
+    /// stay reachable through `Arc<Generation>` and `PinnedSnapshot` views;
+    /// unpinned lookups of superseded `/remotes` `NodeId`s keep resolving until
+    /// compaction (`MAX_GENERATION_DEPTH` overlays) drops them from the current
+    /// generation, after which they return `Stale`. `NodeId`s of moved branches
+    /// are never reused for their new content.
+    pub fn refresh_remotes(&self, repo: Repository) -> Result<bool, Error> {
+        if !self.has_remotes_ns {
+            return Ok(false);
+        }
+        let _guard = self
+            .remotes_refresh_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let refs: Vec<RefEntry> = repo
+            .refs()
+            .map_err(git_error)?
+            .into_iter()
+            .filter(|entry| entry.space == RefSpace::Remotes)
+            .collect();
+        let new_tips: HashMap<Vec<u8>, ObjectId> = refs
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.commit))
+            .collect();
+        if *self
+            .remotes_tips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            == new_tips
+        {
+            return Ok(false);
+        }
+
+        let current = self.generation.load_full();
+        let delta = build_remotes_delta(
+            self.remotes_dir,
+            &current,
+            &repo,
+            &refs,
+            &self.templates,
+            &|| self.alloc_id(),
+        )?;
+        self.repo.store(Arc::new(repo));
+        self.install_generation(delta);
+        *self
+            .remotes_tips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = new_tips;
+        Ok(true)
     }
 
     /// Allocates the next `NodeId` from the monotonic counter. Never returns
@@ -285,15 +369,19 @@ impl Snapshot {
     /// would exceed [`MAX_GENERATION_DEPTH`]. Concurrent callers never lose a
     /// delta: on a lost compare-and-swap race the next state is rebuilt over the
     /// winning generation. `node_count` grows only by ids not already in the node
-    /// table. Older `Arc<Generation>` handles keep their nodes alive. `/rev`
-    /// roots do not use overlays, so production callers arrive with namespace
-    /// hot-swap (#3); exercised by model tests until then.
-    #[cfg(test)]
+    /// table and shrinks by pruned ids absent from the slab. Compaction flattens
+    /// the chain and drops superseded `/remotes` nodes no longer reachable from
+    /// the new `/remotes` (all non-`/remotes` keys are kept), so unpinned lookups
+    /// of those pruned ids return `Stale` while older `Arc<Generation>` handles
+    /// and `PinnedSnapshot` views keep their nodes alive. `/rev` roots do not use
+    /// overlays, so `/remotes` hot-swap (#3) is the production caller alongside
+    /// model tests.
     fn install_generation(&self, delta: HashMap<NodeId, Arc<Node>>) {
-        // Set on every attempt, so after `rcu` returns it holds the winning one.
+        // Set on every attempt, so after `rcu` returns they hold the winning ones.
         let added = Cell::new(0u64);
+        let removed = Cell::new(0u64);
         self.generation.rcu(|current| {
-            // Compaction never removes keys from the chain, so a node id missing
+            // Non-pruned ids never disappear from the chain, so a delta id missing
             // from `current` and from the slab is absent from the node table.
             added.set(
                 delta
@@ -317,11 +405,13 @@ impl Snapshot {
                 for (id, node) in &delta {
                     flat.insert(*id, Arc::clone(node));
                 }
+                removed.set(self.prune_superseded_remotes(&mut flat));
                 Arc::new(Generation {
                     prev: None,
                     delta: flat,
                 })
             } else {
+                removed.set(0);
                 Arc::new(Generation {
                     prev: Some(Arc::clone(current)),
                     delta: delta.clone(),
@@ -329,7 +419,65 @@ impl Snapshot {
             }
         });
         self.node_count.fetch_add(added.get(), Ordering::Relaxed);
+        self.node_count.fetch_sub(removed.get(), Ordering::Relaxed);
         self.reap_materialized(REAP_SLOTS_PER_GENERATION);
+    }
+
+    /// Removes superseded `/remotes` nodes (no longer reachable from the new
+    /// `/remotes` root) from a compacted generation's `flat` map. Every non-`/remotes`
+    /// key (`ROOT`, `/heads`, `/tags`, `/rev` and unrelated overlay nodes) and every
+    /// live `/remotes` node is kept. Returns how many removed ids were not also
+    /// present in the slab, so `node_count` can subtract them exactly.
+    fn prune_superseded_remotes(&self, flat: &mut HashMap<NodeId, Arc<Node>>) -> u64 {
+        if !self.has_remotes_ns || !flat.contains_key(&self.remotes_dir) {
+            return 0;
+        }
+        let remotes_dir = self.remotes_dir;
+        let mut live = HashSet::new();
+        let mut stack = vec![remotes_dir];
+        while let Some(id) = stack.pop() {
+            let Some(node) = flat.get(&id) else {
+                continue;
+            };
+            if !live.insert(id) {
+                continue;
+            }
+            if let NodeBody::NsDir(dir) = &node.body {
+                stack.extend(dir.children.iter().map(|c| c.node.id));
+            }
+        }
+
+        // Candidate `/remotes` ids are those whose `parent` chain in `flat`
+        // reaches `remotes_dir`; nodes parented directly at ROOT are outside it.
+        let mut superseded = Vec::new();
+        for (&id, node) in flat.iter() {
+            if id == ROOT || id == remotes_dir || live.contains(&id) {
+                continue;
+            }
+            let mut parent = node.parent;
+            let mut steps = 0usize;
+            loop {
+                match parent {
+                    Some(p) if p == remotes_dir => {
+                        superseded.push(id);
+                        break;
+                    }
+                    Some(p) if steps < flat.len() => {
+                        steps += 1;
+                        parent = flat.get(&p).and_then(|n| n.parent);
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        let mut removed = 0u64;
+        for id in superseded {
+            if flat.remove(&id).is_some() && self.materialized.get(id).is_none() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Reaps up to `budget` slab slots that no other strong owner holds and
@@ -344,7 +492,8 @@ impl Snapshot {
 
     /// Template of `tree_oid`, shared by every caller through the snapshot cache.
     fn template(&self, tree_oid: ObjectId) -> Result<Arc<TreeTemplate>, Error> {
-        tree_template(&self.repo, tree_oid, &self.templates)
+        let repo = self.repo.load_full();
+        tree_template(&repo, tree_oid, &self.templates)
     }
 
     /// Children of a `TreeDir` node, materialised once from the in-memory
@@ -514,7 +663,7 @@ impl Snapshot {
         if let Some(blob) = cached {
             return Ok(blob);
         }
-        let blob = Arc::new(self.repo.blob(oid).map_err(git_error)?);
+        let blob = Arc::new(self.repo.load().blob(oid).map_err(git_error)?);
         Ok(self
             .blobs
             .lock()
@@ -582,7 +731,7 @@ impl Snapshot {
         if let Some(id) = self.lock_rev_roots_read().get(&oid).map(|node| node.id) {
             return Ok(id);
         }
-        let commit = self.repo.commit(oid).map_err(rev_error)?;
+        let commit = self.repo.load().commit(oid).map_err(rev_error)?;
         let template = self.template(commit.tree)?;
         let mtime = Timestamp {
             secs: commit.time_secs,
@@ -676,6 +825,64 @@ impl Vfs for Snapshot {
         let generation = self.generation.load_full();
         let node = self.get_node_in(Some(&generation), dir)?;
         node.is_dir().then_some(node.version)
+    }
+
+    fn generation_view(&self) -> Option<Arc<dyn Vfs>> {
+        let snap = self.self_ref.get()?.upgrade()?;
+        let generation = snap.generation.load_full();
+        Some(Arc::new(PinnedSnapshot { snap, generation }))
+    }
+}
+
+/// A [`Vfs`] view pinned to one `Arc<Generation>` of a [`Snapshot`]: every
+/// method resolves nodes in that generation, never in a newer one.
+struct PinnedSnapshot {
+    snap: Arc<Snapshot>,
+    generation: Arc<Generation>,
+}
+
+impl Vfs for PinnedSnapshot {
+    fn root(&self) -> NodeId {
+        ROOT
+    }
+    fn parent(&self, node: NodeId) -> Result<NodeId, Error> {
+        self.snap.parent_in(Some(&self.generation), node)
+    }
+    fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, Error> {
+        self.snap.lookup_in(Some(&self.generation), dir, name)
+    }
+    fn getattr(&self, node: NodeId) -> Result<Attr, Error> {
+        self.snap.getattr_in(Some(&self.generation), node)
+    }
+    fn readdir(
+        &self,
+        dir: NodeId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, Error> {
+        self.snap
+            .readdir_in(Some(&self.generation), dir, after, limit)
+    }
+    fn read(&self, node: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        self.snap.read_in(Some(&self.generation), node, offset, buf)
+    }
+    fn readlink(&self, node: NodeId) -> Result<String, Error> {
+        self.snap.readlink_in(Some(&self.generation), node)
+    }
+    fn statfs(&self) -> StatFs {
+        self.snap.statfs()
+    }
+    fn dir_version(&self, dir: NodeId) -> Option<u64> {
+        let node = self.snap.get_node_in(Some(&self.generation), dir)?;
+        node.is_dir().then_some(node.version)
+    }
+    fn generation_view(&self) -> Option<Arc<dyn Vfs>> {
+        // Nested views must stay pinned to this view's generation, never `None`
+        // (which tells callers to fall back to the live, unpinned filesystem).
+        Some(Arc::new(PinnedSnapshot {
+            snap: Arc::clone(&self.snap),
+            generation: Arc::clone(&self.generation),
+        }))
     }
 }
 

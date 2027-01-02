@@ -29,7 +29,6 @@ impl Generation {
     }
 
     /// Number of generations linked together, including `self`.
-    #[cfg(test)]
     pub(super) fn chain_len(&self) -> usize {
         let mut len = 1;
         let mut generation = self;

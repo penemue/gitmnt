@@ -798,6 +798,13 @@ impl<V: Vfs + ?Sized> Checker<'_, V> {
 ///   changes **if and only if** its child set or a child's version changes,
 ///   including synthetic namespace directories across a generation swap.
 ///
+/// This checker never relaxes the first rule, so callers must pass a `next` that
+/// still holds every node of `prev`. `/remotes` overlay compaction prunes
+/// superseded `/remotes` nodes from the compacted generation (making them
+/// `Stale` there while the pinned old generation keeps resolving them); once
+/// that has happened, check the new view with [`check_invariants`] and old
+/// subtrees with [`check_invariants_at`] instead of crossing the pruning.
+///
 /// Returns the first violation found.
 pub fn check_generation_invariants<P: Vfs + ?Sized, N: Vfs + ?Sized>(
     prev: &P,

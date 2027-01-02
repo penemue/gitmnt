@@ -32,9 +32,11 @@ In scope:
   `readlink`, `statfs` (§6), mapped onto the NFSv4.1 operations of §9;
 - lazy resolution of `/rev/<sha>` subtrees and lazy reads of blobs from git
   objects (nothing written to a working directory);
+- background fetch of remote-tracking branches and in-place `/remotes`
+  hot-swap for default mounts (never for `--rev` mounts, §8);
 - lifecycle: the volume lives while the server process keeps it mounted;
-  `SIGINT`, `SIGTERM` or `SIGHUP` trigger unmount (see §10 for force-exit and
-  leftover-mount cases).
+  `SIGINT` and `SIGTERM` trigger unmount and `SIGHUP` triggers an on-demand
+  `/remotes` refresh (see §10 for force-exit and leftover-mount cases).
 
 Out of scope (deliberately):
 
@@ -59,7 +61,7 @@ Limitations to know about:
 |---|---|---|
 | D1 | Own NFSv4.1 server mounted via NetFS, not FUSE | Mounts as the user through the system NetFS (`NetAuthSysAgent` and non-setuid `mount_nfs`): no kext, no package install, no root. NFSv4.1 needs one TCP port (no portmapper/mountd) and `SEQUENCE` sessions for retransmit handling. Avoids TCC driver approval, though reading the mount still needs the "Network Volumes" grant |
 | D2 | Rust + `gix` | Safe byte/path handling and a single self-contained binary (dynamically linked to system frameworks such as NetFS and libSystem, not a statically linked binary). `gix` gives in-process object access without spawning `git` |
-| D3 | Read-only snapshot, versioned generations | A snapshot is immutable within a generation, generations are ordered, and node ids are never reused for different content (data-model rule, §7). Within a generation nothing changes → no cache invalidation on data change; filesystem mutations are refused by the transport (`NFS4ERR_ROFS`) |
+| D3 | Read-only snapshot, versioned generations | A snapshot is immutable within a generation, generations are ordered, and node ids are never reused for different content (data-model rule, §7). Live updates swap only the `/remotes` overlay generation (`refresh_remotes`); `/heads`, `/tags`, `/rev` and `--rev` stay pinned. Within a generation nothing changes; filesystem mutations are refused by the transport (`NFS4ERR_ROFS`) |
 | D4 | `.git` is not exposed | This is a tree viewer, not a working copy. `Snapshot` filters the name `.git` explicitly at every depth, so even a tree that contains a `.git` entry does not show it (`.gitignore` and `.github` are untouched) |
 | D5 | Core, transport and platform are separate | `gitmnt-core` knows nothing about NFS; `gitmnt-nfs` knows nothing about git refs/oids; OS mounting lives in `gitmnt-mount`. The core crate itself only has a small `#[cfg(unix)]` metadata helper for repo-owner `uid`/`gid` with a non-Unix fallback |
 | D6 | Dependencies point downwards only | The dependency graph is a DAG (§4); a transport change does not touch `gitmnt-core`, and a new transport is a new crate over `Vfs` |
@@ -159,14 +161,16 @@ Methods of `pub trait Vfs: Send + Sync` (all take `&self`):
 | `readlink(node) -> Result<String, Error>` | Symlink target (non-empty, UTF-8, byte length equals `Attr::size`); file/dir → `NotSymlink`; unknown `node` → `Stale` |
 | `statfs() -> StatFs` | Never fails; `block_size != 0`, `name_max == NAME_MAX` |
 | `dir_version(dir) -> Option<u64>` | Default body returns `None` so existing `Vfs` implementations need not implement it. `Snapshot` returns `Some(node.version)` for directories and `None` for non-directories or unknown `dir` |
+| `generation_view() -> Option<Arc<dyn Vfs>>` | Default body returns `None`, telling callers to use the filesystem itself. `Snapshot` returns a `Vfs` view pinned to the generation current at the moment of the call (requires `Snapshot::bind_arc` on the owning `Arc<Snapshot>`) |
 
 Cross-cutting rules:
 
 - Unknown `NodeId`s — including `u64::MAX` and ids never handed out by this
   filesystem — return `Error::Stale` in every method that takes a `NodeId`. An
   earlier materialised `NodeId` also returns `Stale` once its generation and
-  every materialised parent holding it are gone; its `NodeId` is still never
-  reused.
+  every materialised parent holding it are gone, and a superseded `/remotes`
+  `NodeId` returns `Stale` for unpinned lookups once overlay compaction prunes
+  it (§7); its `NodeId` is still never reused.
 - `NodeId`s are unique within one snapshot and never reused for different
   content, within or across generations. `Snapshot` allocates them from one
   monotonic counter shared by all generations of that snapshot, so the same
@@ -181,7 +185,10 @@ Cross-cutting rules:
   short cache-map lock is taken). Each `Snapshot` `Vfs` method loads the current
   generation once and resolves all of its node lookups against that pinned
   generation, so a single call (for example `readdir`) never mixes two
-  generations.
+  generations. Multi-operation NFS `COMPOUND` requests go one step further and
+  pin one generation for the whole `COMPOUND` via `generation_view` (§9).
+  Node-table reads never hold a lock across object database access; object
+  reads load the current `Repository` handle from `repo: ArcSwap<Repository>`.
 
 Checker (`gitmnt_core::invariants`): `check_invariants` and `check_invariants_at`
 verify root identity, `Stale` on unknown ids, name-limit/error-code rules,
@@ -195,6 +202,11 @@ NodeId↔path bijection within one walk, `mode`/`nlink`/`nanos` rules and
 answering `Stale` in `next`, no `NodeId` reuse across path/kind, unchanged file
 attributes behind an unchanged `NodeId` (including old handles), and directory
 `change`/`dir_version` changing iff the child set or a child's version changes.
+The checker never relaxes that rule, so it is run on pairs whose `next` still
+holds every `prev` node (non-compacting swaps, or when no `prev` `/remotes` node
+was pruned from `next`); after compaction prunes superseded `/remotes` nodes,
+post-compaction checks use `check_invariants` on the new view and
+`check_invariants_at` on pinned old subtrees.
 The checkers do **not** check lock hold times,
 and plain `check_invariants` does not descend into `/rev/<sha>` (pass such a
 node explicitly to `check_invariants_at`). Both
@@ -207,7 +219,8 @@ node explicitly to `check_invariants_at`). Both
 - `Snapshot::open` (default mode) reads refs once, builds one shared
   `Arc<TreeTemplate>` per unique git `tree_oid`, and creates thin nodes for the
   synthetic namespace and for each ref tree's root. Moving, creating or deleting
-  refs afterwards does not change `/heads`, `/tags` or `/remotes`.
+  refs afterwards does not change `/heads`, `/tags` or `/rev`; `/remotes`
+  changes only through `Snapshot::refresh_remotes` (§8).
 - `Snapshot::open_rev` (`--rev`) makes the pinned commit's tree template the
   filesystem root (`ROOT`); the `/heads`, `/tags`, `/remotes` and `/rev`
   directories do not exist at all.
@@ -248,11 +261,17 @@ node explicitly to `check_invariants_at`). Both
   an `ArcSwap<Generation>`: a swap is an atomic compare-and-swap loop (`rcu`)
   that rebuilds over the winning generation on a lost race, so concurrent
   writers never lose a `delta`, and old generations stay alive through `Arc`
-  refcount for open handles (no manual ring of generations). Overlay chains
-  are bounded to `MAX_GENERATION_DEPTH` = 3 generations and compacted by
-  rebuilding a flat `HashMap`. Overlays are exercised by model tests and power
-  namespace hot-swap (#3); resolved `/rev` roots are snapshot-global nodes in
-  the slab cache, so resolving `/rev` does not install a generation.
+  refcount for pinned views and open handles (no manual ring of generations).
+  Overlay chains are bounded to `MAX_GENERATION_DEPTH` = 3 generations and
+  compacted by rebuilding a flat `HashMap` that keeps every non-`/remotes` key
+  and every live `/remotes` node but drops superseded `/remotes` bucket/leaf
+  nodes no longer reachable from the new `/remotes` (adjusting `node_count`
+  by the number of dropped ids not held in the slab). Unpinned lookups of
+  pruned ids then return `Stale` (NFS `NFS4ERR_STALE`); `PinnedSnapshot` views
+  pin their own `Arc<Generation>` chain and keep reading old nodes without
+  `Stale`. Overlays power namespace hot-swap (#3) and model tests; resolved
+  `/rev` roots are snapshot-global nodes in the slab cache, so resolving `/rev`
+  does not install a generation.
 - The node table consists of the current generation chain plus a lock-free
   `NodeSlab` cache (`ArcSwapOption` slots in segments published via `ArcSwap`)
   holding materialised thin tree nodes that are also owned by their parent
@@ -290,7 +309,11 @@ node explicitly to `check_invariants_at`). Both
   changes, including synthetic namespaces under a generation swap.
 - NFS `READDIR` takes its `cookieverf` from `Vfs::dir_version` when it returns
   `Some` (`version.to_be_bytes()` for `Snapshot`), and falls back to the
-  server-wide epoch-derived verifier when `dir_version` is `None`.
+  server-wide epoch-derived verifier when `dir_version` is `None`. A non-zero
+  cookie with a non-matching `cookieverf` is rejected with `NFS4ERR_NOT_SAME`
+  (RFC 5661 §18.23.3), so paging never resumes on a changed listing. The
+  server-side readdir cache is keyed by `(NodeId, cookieverf)` and never serves
+  entries from a superseded generation under a new verifier.
 
 **`Attr` values in `Snapshot`**:
 
@@ -345,8 +368,9 @@ Default mount root contains four directories:
 
 - **`/heads`, `/tags`, `/remotes`** mirror the ref spaces below `refs/`. Putting
   the three spaces in separate roots avoids cross-kind collisions (branch `x`
-  and tag `x` coexist).
-- **Which refs are pinned** (`Repository::refs`): refs come from `gix`
+  and tag `x` coexist). `/heads` and `/tags` stay pinned for the whole mount;
+  `/remotes` is updated in place by generation hot-swap (below).
+- **Which refs are read** (`Repository::refs`): refs come from `gix`
   references sorted by `(space, name bytes)`. Skipped before `Snapshot` sees
   them: non-object/symbolic refs such as `refs/remotes/origin/HEAD`, ref names
   with unusable components (leading `.` or > 255 bytes), and tags that cannot be
@@ -369,7 +393,78 @@ Default mount root contains four directories:
   `Error::NotSupported` (at Vfs level; SHA-256 repositories never open anyway).
 - **New commits after mount**: commits made after start are invisible under
   `/heads/...`, but are reachable through `/rev/<full-commit-sha>` as long as
-  their objects exist in the object database.
+  their objects exist in the local object database. Local branch and tag refs
+  (`refs/heads/*`, `refs/tags/*`) are never updated by background fetch, so
+  `/heads` and `/tags` cannot move. Remote-tracking refs (`refs/remotes/*`) and
+  the `/remotes` namespace **do** move after a background fetch (below).
+- **Background fetch** (default mounts without `--no-fetch` only; `--rev` and
+  `--no-fetch` mounts never fetch or start a refresh worker, and `/remotes`
+  stays as of mount time):
+  - Mount returns from local state immediately; a dedicated single-flight
+    worker thread performs fetches. One pass is kicked off right after signal
+    handlers are installed (before mounting completes), and `SIGHUP` requests
+    additional passes. At most one pass runs at a time and triggers arriving
+    during a pass coalesce into at most one follow-up pass.
+  - Remote selection: the `origin` remote when configured, otherwise the
+    default/only fetch remote. When no named remote exists, no fetch runs (and
+    no warning is printed for a repository with no remotes).
+  - Fetch is in-process `gix` (`fetch_remote_branches` in `gitmnt-git`) with
+    `blocking-network-client` and curl HTTP transport: an in-memory remote
+    with the exact refspec `+refs/heads/*:refs/remotes/<name>/*` and
+    `Tags::None`, so neither tags nor `refs/heads/*` are written. Pack files
+    and ref updates are written by `gix`, not by spawning `git fetch`.
+    After a successful fetch, direct tracking refs under `refs/remotes/<name>/`
+    that are no longer destinations of the fetch's ref mapping are deleted in
+    one `gix` ref transaction (`Change::Delete`); symbolic refs such as
+    `refs/remotes/<name>/HEAD`, refs of other remotes and local heads/tags are
+    untouched. A failed or interrupted fetch prunes nothing. Pruning is on by
+    default (unlike `git fetch`), so `/remotes` reflects server-side branch
+    deletions, but an explicit `remote.<name>.prune` (overriding `fetch.prune`)
+    or `fetch.prune` set to `false` disables it.
+  - Budgets: `DEFAULT_FETCH_BUDGET` = 10 s per pass (a watchdog sets
+    `should_interrupt` after the budget and is cancelled on completion).
+    Enforcement is transport-dependent. For `git://` DNS resolution is capped
+    by the remaining budget on a helper thread and `BudgetTcpStream` caps TCP
+    connect attempts (max 5 s each) and sets OS read/write socket timeouts to
+    the remaining budget, checking `should_interrupt` before each I/O — so a
+    silent or trickling `git://` server is aborted near the budget. For HTTP(S)
+    curl `connect_timeout` = min(4 s, budget) (floored at 1 ms) and stall
+    limits (1 B/s for max(1 s, min(8 s, floor(budget)))) apply, and
+    `should_interrupt` is checked at phase boundaries and during pack receive:
+    an HTTP transfer actively trickling above 1 B/s is caught at phase
+    boundaries rather than by curl's stall timer. `http::Options` are loaded
+    via `repo.transport_options(...)` so git config `http.*` settings (proxy,
+    CA bundle, `sslVerify`, extra headers, user agent) and `remote.<name>.proxy`
+    are preserved (a transport-options type mismatch fails the pass with an
+    error rather than silently dropping config). For `ssh://` and scp-style
+    SSH remotes `gix` spawns an external `ssh` process whose blocking pipe I/O
+    and prompts the budget cannot interrupt: such passes may run past the
+    budget in the background (delaying later passes, since passes are
+    single-flight, with new triggers coalescing into one follow-up). No pass
+    that ends after budget expiry prunes refs, and shutdown never joins or
+    waits on an in-flight pass — an over-budget or stuck pass is abandoned and
+    dies with the process, so mount and unmount are never delayed.
+  - After a successful fetch the worker opens a fresh `Repository` handle (so
+    packs written by the fetch are indexed) and calls
+    `Snapshot::refresh_remotes(repo)`. It stores `repo` into `ArcSwap` before
+    publishing a new generation via `install_generation`, and only if the
+    remote-tracking `(name, commit)` set differs from the last published one;
+    otherwise no generation is published. Failures are logged to stderr and
+    leave the published snapshot untouched.
+- **`/remotes` overlay rule**: `build_remotes_delta` rebuilds `/remotes` and the
+  `/remotes` bucket tree plus `ROOT` under their existing `NodeId`s (preserving
+  `parent`, `mtime` and namespace kind), recomputing `version`/`change` from
+  actual children. Moved/added ref roots get new monotonic leaf `NodeId`s;
+  unchanged ref roots (same tree `version` and commit `mtime`) keep their
+  existing node. Other paths (`/heads`, `/tags`, `/rev`) keep their exact
+  nodes. The chain is bounded to `MAX_GENERATION_DEPTH` = 3 by compaction:
+  compaction prunes superseded `/remotes` nodes unreachable from the new
+  `/remotes` (bounding generation-map size and `total_files` to a constant for
+  an unchanged live ref set), while keeping every non-`/remotes` node id. Before
+  compaction, superseded ids still resolve through `prev` links; after
+  compaction, unpinned lookups of pruned ids return `Stale` (standard NFS
+  filehandle semantics). A `PinnedSnapshot` view always keeps reading its own
+  generation's content without `Stale`.
 
 ## 9. The NFSv4.1 adapter
 
@@ -513,7 +608,11 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
   verbatim instead of returning `RETRY_UNCACHED_REP`.
 - **Sessions and mutable server state**: besides `readdir_cache`, `NfsServer`
   holds `sessions: Mutex<SessionTable>` (and `vfs: Arc<dyn Vfs>`, immutable
-  `epoch`). The session table contains client records (`owner`, verifier, `confirmed`,
+  `epoch`). At the start of `handle_compound` the server captures
+  `vfs.generation_view()` into `CompoundCtx.pinned_vfs` and every `op_*` reads
+  through `vfs_for(ctx)` (the pinned view when present, `self.vfs` otherwise),
+  so one `COMPOUND` never mixes two generations. The session table contains
+  client records (`owner`, verifier, `confirmed`,
   cached `CREATE_SESSION` reply, session list), session records (`clientid`,
   `sessionid`, negotiated channel attrs, up to `NUM_SLOTS` = 64 `SEQUENCE` slots
   with `last_seqid`, `initialized`, `in_flight` and cached reply bytes), and a shared cache
@@ -571,11 +670,14 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
   (19), `fileid` (20, `NodeId`), `maxname` (29, `StatFs.name_max`), `mode` (33,
   `Attr.mode & 0o7777` — type bits stripped per RFC), `numlinks` (35),
   `space_used` (45, equals `Attr.size`), `time_access` (47), `time_metadata` (52)
-  and `time_modify` (53). All three times equal `attr.mtime` because the
-  snapshot is immutable and has no separate ctime/atime tracking. From `StatFs`
-  only `fsid` and `name_max` are read. Because nodes never change within a
-  snapshot, the client's attribute cache can be held long: CLI mounts with
-  `actimeo=60` by default.
+  and `time_modify` (53). All three times equal `attr.mtime` because nodes never
+  mutate within a generation and there is no separate ctime/atime tracking.
+  From `StatFs` only `fsid` and `name_max` are read. Nodes are immutable within
+  a generation, and `actimeo=1` (CLI default) bounds kernel attribute cache
+  staleness to 1 s so `/remotes` hot-swaps reach the kernel client promptly.
+  `actimeo` is mount-wide: it also caps caching for static `/heads`, `/tags` and
+  `/rev` (more GETATTR/LOOKUP traffic on cold walks); embedders using
+  `MountSpec::builder` directly leave it unset by default.
 
 ## 10. Mount (macOS)
 
@@ -589,7 +691,7 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
   `<export>` path segment); options are URL query tokens separated by `?`:
 
   ```text
-  nfs://127.0.0.1:<port>/?options=vers=4.1?options=proto=tcp?options=port=<port>?options=actimeo=60
+  nfs://127.0.0.1:<port>/?options=vers=4.1?options=proto=tcp?options=port=<port>?options=actimeo=1
   ```
 
   Why the unusual `?options=...?options=...` form: the macOS NetFS NFS plugin
@@ -597,7 +699,8 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
   separate `-o` flag to `/sbin/mount_nfs`, so comma-separated options inside one
   token do not work. `vers=4.1`, `proto=tcp` and `port=` are always passed;
   `actimeo=` is passed only when `MountSpec` sets `actimeo_secs` (CLI default:
-  `60` seconds; builder default and bench: unset). **`nolocks` is deliberately
+  `1` second so `/remotes` swaps propagate quickly; builder default and bench:
+  unset). **`nolocks` is deliberately
   not passed** — `mount_nfs` rejects `nolocks` for NFSv4 with `EINVAL` — and
   `rsize`/`wsize` are left at client defaults.
 - **NetFS option dictionaries** (`MountSpec`): open options include
@@ -611,13 +714,23 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
   client's final requests), then stops the TCP server (`server.shutdown()`), then
   exits with code 0. `MountedVolume::Drop` also calls non-force `unmount_path` if
   not already marked unmounted.
-- **Signals** (`ctrlc` with feature `termination` in `gitmnt`):
-  - Handlers for `SIGINT`, `SIGTERM` and `SIGHUP` are installed after TCP bind
-    and `Snapshot` build, before `NetFSMountURLSync`. A signal arriving during
-    mounting is queued and handled right after `mount` returns.
-  - First signal → normal clean-unmount path. A **second signal of any of those
-    three types** → immediate `std::process::exit(130)` without waiting for or
-    running unmount.
+- **Signals**: `SIGINT` is handled by `ctrlc` without its `termination` feature
+  (which would also claim `SIGHUP`); `SIGTERM` and `SIGHUP` are handled by a
+  `signal-hook` iterator thread. Handlers are installed after TCP bind and
+  `Snapshot` build, before `NetFSMountURLSync`. A `SIGINT`/`SIGTERM` arriving
+  during mounting is queued and handled right after `mount` returns.
+  - First `SIGINT`/`SIGTERM` (shared `SignalTracker` counter) → normal
+    clean-unmount path. A **second `SIGINT`/`SIGTERM`** → immediate
+    `std::process::exit(130)` without waiting for or running unmount.
+  - `SIGHUP` → triggers the background `/remotes` refresh outside
+    `SignalTracker`: it never signals the shutdown channel, never unmounts and
+    never counts toward `exit(130)`. On `--rev` or `--no-fetch` mounts (and
+    when no fetch remote is configured) it is a no-op. On shutdown the
+    refresh worker is detached (its sender is dropped and its thread is
+    never joined), then unmount and `server.shutdown()` run with signal
+    handlers still installed, and the signal thread is closed and joined
+    last — so a second SIGINT/SIGTERM during unmount still forces `exit(130)`
+    and a stuck ssh fetch never delays unmount.
 - **Leftover mounts exist**: contrary to "process dies → volume is gone", a
   leftover mount with a dead server is possible when:
   1. the process gets `SIGKILL`;
@@ -646,8 +759,11 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
     `tree_oid` share one `Arc<TreeTemplate>` (including child templates).
   - *Generation overlays*: `generation: ArcSwap<Generation>` with immutable
     `delta: HashMap<NodeId, Arc<Node>>` maps (initial namespace plus ref roots,
-    overlaid namespace containers). `lookup` checks `delta` then `prev` up to
-    the bounded chain depth (3, compacted by rebuilding).
+    overlaid namespace containers on `/remotes` hot-swap, including `ROOT`).
+    `lookup` checks `delta` then `prev` up to the bounded chain depth (3,
+    compacted by rebuilding a flat map without superseded `/remotes` nodes).
+    Older `Arc<Generation>` chains are retained by `PinnedSnapshot` views and
+    by `Arc` refcounts, never by a manual ring.
   - *Materialised thin-node slab cache*: `materialized: NodeSlab` — segments of
     `ArcSwapOption<Node>` slots indexed directly by `NodeId` and a segment
     vector in `ArcSwap`; caches materialised thin nodes of `TreeDir` children
@@ -675,15 +791,21 @@ different `Vfs` using the default `parent()` would get `NotSupported` → `NOTSU
   oid never changes, eviction never requires invalidating correctness — data
   invalidation does not exist.
 - **Object access**: `gix` runs in-process (`ThreadSafeRepository` converted to a
-  thread-local handle per call). Pack files and indexes stay mapped in memory via
-  `mmap` (`gix-pack`), and reads never spawn a `git` process (the only
-  `git` binary invocation in `gitmnt-git` is the `fixture` test helper). Cache
-  hits do not even touch the object database.
+  thread-local handle per call). `Snapshot` holds the repository handle in
+  `repo: ArcSwap<Repository>` and replaces it after each successful fetch (the
+  store happens before publishing the generation that needs the new pack
+  files); each ODB read loads the current `Arc<Repository>`. Pack files and
+  indexes stay mapped in memory via `mmap` (`gix-pack`), and neither reads nor
+  fetches spawn a `git` CLI process (`git` binary invocations in `gitmnt-git`
+  exist only in the `fixture` test helper). Blob cache hits do not even touch
+  the object database; template and blob caches are never invalidated on swap
+  because they are keyed by immutable git object ids.
 - **`statfs` values** (`Snapshot::statfs`): `block_size = 4096`,
   `total_bytes = free_bytes = 1 TiB` (`REPORTED_CAPACITY = 1 << 40`), `total_files`
   = number of distinct node ids currently in the node table (generation chain
   plus non-reaped slab cache entries; overlaid existing `NodeId`s do not add to
-  it and reaped entries subtract from it), `free_files = 0` ("nothing is free to
+  it, superseded `/remotes` ids pruned by compaction subtract from it, and reaped
+  entries subtract from it), `free_files = 0` ("nothing is free to
   allocate"),
   `name_max = 255`, `fsid = self.epoch` (FNV-1a hash of all pinned refs with field
   lengths mixed in, or the commit-derived value in `open_rev`). Two mounts of the
@@ -709,16 +831,21 @@ GITMNT_LIVE_MOUNT=1 cargo test -p gitmnt --test e2e_live_mount -- --nocapture
 | Fixture VFS tests (integration tests of `gitmnt-core`) | `gitmnt-core/tests/snapshot.rs`, `open_rev.rs` | `lookup`/`readdir`/`read`/`readlink` on fixture repos: symlinks, exec bit, empty file, unicode names (`café.txt`), nested branch `fix/ui` (spaces in filenames are tested in `gitmnt-git/tests/repo.rs`, not here), `.git` entries filtered (incl. nested), gitlink/submodule skipping, non-UTF-8 names skipped, size limits, namespace layout, `open_rev` single-commit root, error codes |
 | Golden byte tests | `gitmnt-nfs/tests/{xdr_golden,rpc_golden,compound_golden}.rs` | Exact request bytes → exact response bytes: XDR primitives and edge cases, RPC framing/`AUTH_SYS` parsing, COMPOUND ops and error bytes (`ROFS`, `NOENT`, `NOTDIR` and `STALE` via hex literals, `NOTSUPP`, `BADHANDLE`, `OP_ILLEGAL` and precedence such as `BADHANDLE` before `STALE`) |
 | NFS over TCP tests | `gitmnt-nfs/tests/tcp_server.rs` | Real loopback TCP server (`TcpServer`): sessions/COMPOUND, `PUTFH`/`READ`/`READDIR`, connection limits, clean shutdown against `Vfs` mocks |
-| Git layer tests | `gitmnt-git/tests/` | Refs spaces and names, peeling tags, repo handles, object/tree/blob reading via `gix` on fixture repositories |
-| CLI tests (non-mounting paths) | `gitmnt/tests/cli.rs` | Help/version/bad-option exit code 2, `unmount` of an unmounted path exit 1, mounting onto a file fails synchronously with exit 1 (real `NetFSMountURLSync` error path) |
+| Git layer tests | `gitmnt-git/tests/` (`fetch.rs` too) | Refs spaces and names, peeling tags, repo handles, object/tree/blob reading via `gix` on fixture repositories; bounded `fetch_remote_branches` against local bare remotes: updates only `refs/remotes/*`, force-refspec works, tags and local heads untouched, non-`origin` single remote chosen, closed `git://` port fails fast and silent/stalled `git://` servers are aborted within the fetch budget leaving refs unchanged |
+| `/remotes` hot-swap unit tests | `gitmnt-core/src/snapshot/refresh_tests.rs` | `Snapshot::refresh_remotes` publishes overlays swapping only `/remotes`, moved branches get new leaf `NodeId`s with new content, old handles read old bytes, `/heads`/`/tags`/`/rev` unchanged, `change`/`dir_version` monotonicity and `check_generation_invariants` across non-pruning swaps, compaction depth ≤ 3 with pinned views alive and bounded generation node count (superseded `/remotes` nodes pruned on compaction become `Stale` for unpinned lookups while pinned views still read them), no-op refresh publishes nothing, `--rev` never swaps |
+| `/remotes` fetch + NFS e2e | `gitmnt/tests/e2e_remote_refresh.rs` | Real `git-daemon` over `git://` plus real `NfsServer` over TCP: new remote branch appears after fetch+swap without remount, moved branch serves new bytes and a new `cookieverf`, stale non-zero cookie gets `NFS4ERR_NOT_SAME`, old filehandle keeps reading old bytes, `/heads`/`/rev` unchanged, closed-port remote fails fast and a silent TCP server is aborted near the fetch budget leaving S0 and remote refs unchanged |
+| `COMPOUND` generation pin unit test | `gitmnt-nfs/src/nfs4/dispatch.rs` tests | `Vfs::generation_view` pins one generation for a whole `COMPOUND` `READDIR` (all listing chunks and `cookieverf` from S0 even when `current` flips to S1 mid-listing; the next `COMPOUND` sees S1) |
+| CLI tests (non-mounting paths) | `gitmnt/tests/cli.rs` | Help (including `--no-fetch`)/version/bad-option (including `--no-fetch=true`) exit code 2, `unmount` of an unmounted path exit 1, mounting onto a file fails synchronously with exit 1 (real `NetFSMountURLSync` error path) |
 | TCP end-to-end | `gitmnt/tests/e2e_server.rs` (+ `tests/common/`) | In-process `NfsServer` over TCP serving a `Snapshot` of a fixture repo: client walks refs, reads files and links via NFS and compares against git |
-| Live NetFS mount (opt-in, macOS) | `gitmnt/tests/e2e_live_mount.rs` (`GITMNT_LIVE_MOUNT=1`) | Spawns `gitmnt` binary on a fixture repo; checks volume presence and read-only/nfs flags in the mount table (`/sbin/mount`), finds its port via `lsof`, verifies full content against git **through a loopback NFS client** (not mount paths, because TCC Network Volumes blocks them), sends `SIGINT` and checks exit (code 0 or 130) and disappearance from the mount table; forces unmount cleanup on failure |
+| Live NetFS mount (opt-in, macOS) | `gitmnt/tests/e2e_live_mount.rs` (`GITMNT_LIVE_MOUNT=1`) | Spawns `gitmnt` binary on a fixture repo; checks volume presence and read-only/nfs flags in the mount table (`/sbin/mount`), finds its port via `lsof`, verifies full content against git **through a loopback NFS client** (not mount paths, because TCC Network Volumes blocks them), sends `SIGINT` and checks exit (code 0 or 130) and disappearance from the mount table; forces unmount cleanup on failure. Second test mounts against a silent `git://` server that stalls fetches (mount appears immediately without waiting for the ~10 s budget, warning arrives after the budget, `/remotes` still serves S0), then against a live `git-daemon` and verifies `SIGHUP` publishes a newly pushed remote branch without unmounting or exiting, rapid repeated `SIGHUP`s coalesce safely, and `SIGINT` unmounts cleanly |
 | Benchmarks (manual example, not a test) | `gitmnt` | One `NfsServer` and **one** `Snapshot` stay alive behind one live NetFS mount for the whole run. A separate raw TCP client measures over loopback (avoiding kernel NFS client cache distortion): NetFS mount time; two full recursive walks from `/` (`READDIR` + `LOOKUP`/`GETFH` + `GETATTR`, pass 1 then pass 2 on the **same** snapshot/server — not a fresh snapshot and not `ls -lR`); `stat` (`LOOKUP`+`GETATTR`) and `READ` (first 4 KiB) latencies at p50/p95/p99; RSS of the combined bench process via `ps` after mount and after walks. Cleanup uses forced unmount |
 
-Signal-lifecycle note: `SignalTracker` counting is unit-tested, and live `SIGINT`
-is covered by the opt-in live-mount test (which tolerates exit code 0 or 130).
-Dedicated automated tests for `SIGTERM`, `SIGHUP` or a second-signal exit-130
-path are not currently present.
+Signal-lifecycle note: `SignalTracker` counting and `RefreshCoordinator`
+single-flight trigger coalescing are unit-tested. Live `SIGINT` and `SIGHUP`
+(refresh without unmount, process stays alive) are covered by the opt-in
+live-mount tests (which tolerate exit code 0 or 130). Dedicated end-to-end
+tests for `SIGTERM` and the second-signal exit-130 path are not currently
+present.
 
 ## 13. Invariants (for contributors)
 

@@ -7,7 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-ctrlc = { version = "3.5", features = ["termination"] }
+ctrlc = { version = "3.5" }
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 gitmnt-git = { path = "../gitmnt-git" }
 gitmnt-mount = { path = "../gitmnt-mount" }
 gitmnt-nfs = { path = "../gitmnt-nfs" }

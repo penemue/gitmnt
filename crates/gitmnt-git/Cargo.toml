@@ -14,7 +14,10 @@ fixture = []
 # `gix::ThreadSafeRepository` is not `Send` when gix is built without default
 # features: its config cache is not `Sync` unless gix's own `parallel` feature
 # is on, and the filesystem's threads require `Send + Sync`.
-gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "parallel", "revision"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "parallel", "revision", "blocking-network-client", "blocking-http-transport-curl"] }
+# Exact pin: HttpOptions downcast in fetch.rs must be the same crate version (TypeId)
+# as inside `gix::Repository::transport_options`; update together with `gix`.
+gix-transport = { version = "=0.63.0", default-features = false, features = ["http-client-curl"] }
 
 [dev-dependencies]
 gitmnt-git = { path = ".", features = ["fixture"] }

@@ -294,14 +294,12 @@ fn generation_overlay_keeps_old_nodes_and_directory_versions_track_children() {
 
     assert_eq!(prev_view.lookup(origin, "main"), Ok(old_main));
     assert_eq!(prev_view.getattr(old_main), Ok(old_main_attr));
-    assert_eq!(snap.getattr(old_main), Ok(old_main_attr));
+    // Compaction prunes superseded `/remotes` nodes: unpinned lookups of the old
+    // leaf id now answer Stale, while the pinned generation still reads it.
+    assert_eq!(snap.getattr(old_main), Err(Error::Stale));
     check_invariants(&snap).expect("invariants hold after compaction");
-    let final_view = GenerationView {
-        snap: &snap,
-        generation: snap.generation.load_full(),
-    };
-    check_generation_invariants(&prev_view, &final_view)
-        .expect("cross-generation invariants after compaction");
+    check_invariants_at(&prev_view, old_main)
+        .expect("pinned old subtree invariants after compaction");
 }
 
 fn first_file_node(snap: &Snapshot) -> NodeId {

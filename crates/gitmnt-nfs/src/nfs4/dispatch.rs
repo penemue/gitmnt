@@ -91,6 +91,9 @@ pub(super) struct CompoundCtx {
     /// With `sa_cachethis = true`, maximum COMPOUND body bytes that may be
     /// cached without `REP_TOO_BIG_TO_CACHE`: `ca_maxresponsesize_cached - 24`.
     cache_budget: Option<usize>,
+    /// Generation-pinned view of `NfsServer::vfs` for this `COMPOUND`, when the
+    /// VFS supports live generation swaps (`Vfs::generation_view`).
+    pub(super) pinned_vfs: Option<Arc<dyn Vfs>>,
 }
 
 impl CompoundCtx {
@@ -220,11 +223,17 @@ impl NfsServer {
         v
     }
 
-    pub(super) fn cookieverf_for(&self, node: NodeId) -> [u8; 8] {
-        match self.vfs.dir_version(node) {
+    pub(super) fn cookieverf_for(&self, vfs: &dyn Vfs, node: NodeId) -> [u8; 8] {
+        match vfs.dir_version(node) {
             Some(version) => version.to_be_bytes(),
             None => self.cookieverf(),
         }
+    }
+
+    /// The filesystem handle for one `COMPOUND`: the pinned generation view
+    /// captured at the start of `handle_compound` when the VFS provides one.
+    pub(super) fn vfs_for<'a>(&'a self, ctx: &'a CompoundCtx) -> &'a dyn Vfs {
+        ctx.pinned_vfs.as_deref().unwrap_or(self.vfs.as_ref())
     }
 
     /// Executes a `COMPOUND4args` XDR payload.
@@ -280,6 +289,7 @@ impl NfsServer {
         let mut ctx = CompoundCtx {
             used: 4 + tag_overhead + 4, // status + tag + resarray length word
             budget: internal_body_budget,
+            pinned_vfs: self.vfs.generation_view(),
             ..CompoundCtx::default()
         };
         let mut results: Vec<(u32, u32, Vec<u8>)> = Vec::new();
@@ -576,7 +586,7 @@ impl NfsServer {
     ) -> OpOutcome {
         match opnum {
             OP_PUTROOTFH | OP_PUTPUBFH => {
-                ctx.cfh = Some(self.vfs.root());
+                ctx.cfh = Some(self.vfs_for(ctx).root());
                 OpOutcome::ok_void(opnum)
             }
             OP_PUTFH => self.op_putfh(dec, ctx),
@@ -687,7 +697,7 @@ impl NfsServer {
             Err(fh::FhError::BadHandle) => return OpOutcome::fail(OP_PUTFH, NFS4ERR_BADHANDLE),
             Err(fh::FhError::Stale) => return OpOutcome::fail(OP_PUTFH, NFS4ERR_STALE),
         };
-        match self.vfs.getattr(node) {
+        match self.vfs_for(ctx).getattr(node) {
             Ok(_) => {
                 ctx.cfh = Some(node);
                 OpOutcome::ok_void(OP_PUTFH)
@@ -713,8 +723,8 @@ impl NfsServer {
         let Some(cfh) = ctx.cfh else {
             return OpOutcome::fail(OP_LOOKUP, NFS4ERR_NOFILEHANDLE);
         };
-        match check_component(raw_name, self.vfs.statfs().name_max) {
-            Ok(name) => match self.vfs.lookup(cfh, name) {
+        match check_component(raw_name, self.vfs_for(ctx).statfs().name_max) {
+            Ok(name) => match self.vfs_for(ctx).lookup(cfh, name) {
                 Ok(child) => {
                     ctx.cfh = Some(child);
                     OpOutcome::ok_void(OP_LOOKUP)
@@ -729,14 +739,14 @@ impl NfsServer {
         let Some(cfh) = ctx.cfh else {
             return OpOutcome::fail(OP_LOOKUPP, NFS4ERR_NOFILEHANDLE);
         };
-        let attr = match self.vfs.getattr(cfh) {
+        let attr = match self.vfs_for(ctx).getattr(cfh) {
             Ok(attr) => attr,
             Err(e) => return OpOutcome::fail(OP_LOOKUPP, vfs_status(e)),
         };
         if attr.kind != NodeKind::Dir {
             return OpOutcome::fail(OP_LOOKUPP, NFS4ERR_NOTDIR);
         }
-        match self.vfs.parent(cfh) {
+        match self.vfs_for(ctx).parent(cfh) {
             Ok(parent) => {
                 ctx.cfh = Some(parent);
                 OpOutcome::ok_void(OP_LOOKUPP)
@@ -755,11 +765,11 @@ impl NfsServer {
         let Some(node) = ctx.cfh else {
             return OpOutcome::fail(OP_GETATTR, NFS4ERR_NOFILEHANDLE);
         };
-        let attr = match self.vfs.getattr(node) {
+        let attr = match self.vfs_for(ctx).getattr(node) {
             Ok(attr) => attr,
             Err(e) => return OpOutcome::fail(OP_GETATTR, vfs_status(e)),
         };
-        let st = self.vfs.statfs();
+        let st = self.vfs_for(ctx).statfs();
         let mut enc = Encoder::new();
         write_fattr(
             &mut enc,
@@ -780,7 +790,7 @@ impl NfsServer {
         let Some(node) = ctx.cfh else {
             return OpOutcome::fail(OP_ACCESS, NFS4ERR_NOFILEHANDLE);
         };
-        if let Err(e) = self.vfs.getattr(node) {
+        if let Err(e) = self.vfs_for(ctx).getattr(node) {
             return OpOutcome::fail(OP_ACCESS, vfs_status(e));
         }
         let mut enc = Encoder::new();
@@ -797,7 +807,7 @@ impl NfsServer {
         let Some(node) = ctx.cfh else {
             return OpOutcome::fail(OP_READ, NFS4ERR_NOFILEHANDLE);
         };
-        let attr = match self.vfs.getattr(node) {
+        let attr = match self.vfs_for(ctx).getattr(node) {
             Ok(attr) => attr,
             Err(e) => return OpOutcome::fail(OP_READ, vfs_status(e)),
         };
@@ -825,7 +835,7 @@ impl NfsServer {
         let n = if want == 0 {
             0
         } else {
-            match self.vfs.read(node, args.offset, &mut buf) {
+            match self.vfs_for(ctx).read(node, args.offset, &mut buf) {
                 Ok(n) => n.min(buf.len()),
                 Err(e) => return OpOutcome::fail(OP_READ, vfs_status(e)),
             }
@@ -842,7 +852,7 @@ impl NfsServer {
         let Some(node) = ctx.cfh else {
             return OpOutcome::fail(OP_READLINK, NFS4ERR_NOFILEHANDLE);
         };
-        match self.vfs.readlink(node) {
+        match self.vfs_for(ctx).readlink(node) {
             Ok(target) => {
                 let mut enc = Encoder::new();
                 enc.string(&target);
@@ -877,17 +887,17 @@ impl NfsServer {
         let node = match &args.target {
             OpenTarget::CurrentFh => cfh,
             OpenTarget::Name(raw_name) => {
-                let name = match check_component(raw_name, self.vfs.statfs().name_max) {
+                let name = match check_component(raw_name, self.vfs_for(ctx).statfs().name_max) {
                     Ok(name) => name,
                     Err(st) => return OpOutcome::fail(OP_OPEN, st),
                 };
-                match self.vfs.lookup(cfh, name) {
+                match self.vfs_for(ctx).lookup(cfh, name) {
                     Ok(child) => child,
                     Err(e) => return OpOutcome::fail(OP_OPEN, vfs_status(e)),
                 }
             }
         };
-        let attr = match self.vfs.getattr(node) {
+        let attr = match self.vfs_for(ctx).getattr(node) {
             Ok(attr) => attr,
             Err(e) => return OpOutcome::fail(OP_OPEN, vfs_status(e)),
         };
@@ -960,7 +970,7 @@ impl NfsServer {
         let Some(cfh) = ctx.cfh else {
             return OpOutcome::fail(opnum, NFS4ERR_NOFILEHANDLE);
         };
-        let attr = match self.vfs.getattr(cfh) {
+        let attr = match self.vfs_for(ctx).getattr(cfh) {
             Ok(attr) => attr,
             Err(e) => return OpOutcome::fail(opnum, vfs_status(e)),
         };
@@ -969,17 +979,17 @@ impl NfsServer {
         }
 
         if with_name {
-            let name = match check_component(&name_raw, self.vfs.statfs().name_max) {
+            let name = match check_component(&name_raw, self.vfs_for(ctx).statfs().name_max) {
                 Ok(name) => name,
                 Err(st) => return OpOutcome::fail(opnum, st),
             };
-            if let Err(e) = self.vfs.lookup(cfh, name) {
+            if let Err(e) = self.vfs_for(ctx).lookup(cfh, name) {
                 return OpOutcome::fail(opnum, vfs_status(e));
             }
         } else {
             match style {
                 SECINFO_STYLE4_CURRENT_FH => {}
-                SECINFO_STYLE4_PARENT => match self.vfs.parent(cfh) {
+                SECINFO_STYLE4_PARENT => match self.vfs_for(ctx).parent(cfh) {
                     Ok(_) => {}
                     // RFC 18.45.3: PARENT at root -> NFS4ERR_NOENT.
                     Err(VfsError::NotFound) => return OpOutcome::fail(opnum, NFS4ERR_NOENT),
@@ -1004,7 +1014,7 @@ impl NfsServer {
         let Some(node) = ctx.cfh else {
             return OpOutcome::fail(opnum, NFS4ERR_NOFILEHANDLE);
         };
-        let attr = match self.vfs.getattr(node) {
+        let attr = match self.vfs_for(ctx).getattr(node) {
             Ok(attr) => attr,
             Err(e) => return OpOutcome::fail(opnum, vfs_status(e)),
         };
@@ -1021,7 +1031,7 @@ impl NfsServer {
         let expected = encode_attr_values(
             node,
             &attr,
-            &self.vfs.statfs(),
+            &self.vfs_for(ctx).statfs(),
             &req_norm,
             &fh::encode(self.epoch, node),
         );
@@ -1524,8 +1534,155 @@ mod unit_tests {
 
         let fallback = NfsServer::with_epoch(Arc::new(gitmnt_core::testing::MemVfs::new()), 42);
         assert_eq!(
-            fallback.cookieverf_for(gitmnt_core::ROOT),
+            fallback.cookieverf_for(fallback.vfs.as_ref(), gitmnt_core::ROOT),
             fallback.cookieverf()
         );
+    }
+
+    #[test]
+    fn compound_pins_one_generation_during_concurrent_readdir_swap() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct PinnedGenView {
+            inner: Arc<gitmnt_core::testing::MemVfs>,
+            ver: u64,
+            shared_gen: Arc<AtomicU64>,
+            switched: std::sync::atomic::AtomicBool,
+        }
+
+        impl Vfs for PinnedGenView {
+            fn root(&self) -> NodeId {
+                gitmnt_core::ROOT
+            }
+            fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, VfsError> {
+                self.inner.lookup(dir, name)
+            }
+            fn getattr(&self, node: NodeId) -> Result<gitmnt_core::Attr, VfsError> {
+                self.inner.getattr(node)
+            }
+            fn readdir(
+                &self,
+                dir: NodeId,
+                after: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<DirEntry>, VfsError> {
+                if !self.switched.swap(true, Ordering::SeqCst) {
+                    // Simulate a generation swap right after the first chunk.
+                    self.shared_gen.store(2, Ordering::SeqCst);
+                }
+                self.inner.readdir(dir, after, limit)
+            }
+            fn read(&self, node: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+                self.inner.read(node, offset, buf)
+            }
+            fn readlink(&self, node: NodeId) -> Result<String, VfsError> {
+                self.inner.readlink(node)
+            }
+            fn statfs(&self) -> StatFs {
+                self.inner.statfs()
+            }
+            fn dir_version(&self, _dir: NodeId) -> Option<u64> {
+                Some(self.ver)
+            }
+        }
+
+        struct TwoGenVfs {
+            gen_a: Arc<gitmnt_core::testing::MemVfs>,
+            gen_b: Arc<gitmnt_core::testing::MemVfs>,
+            current: Arc<AtomicU64>,
+        }
+
+        impl TwoGenVfs {
+            fn pick(&self) -> (Arc<gitmnt_core::testing::MemVfs>, u64) {
+                if self.current.load(Ordering::SeqCst) == 1 {
+                    (Arc::clone(&self.gen_a), 1)
+                } else {
+                    (Arc::clone(&self.gen_b), 2)
+                }
+            }
+        }
+
+        impl Vfs for TwoGenVfs {
+            fn root(&self) -> NodeId {
+                gitmnt_core::ROOT
+            }
+            fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, VfsError> {
+                self.pick().0.lookup(dir, name)
+            }
+            fn getattr(&self, node: NodeId) -> Result<gitmnt_core::Attr, VfsError> {
+                self.pick().0.getattr(node)
+            }
+            fn readdir(
+                &self,
+                dir: NodeId,
+                after: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<DirEntry>, VfsError> {
+                self.pick().0.readdir(dir, after, limit)
+            }
+            fn read(&self, node: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+                self.pick().0.read(node, offset, buf)
+            }
+            fn readlink(&self, node: NodeId) -> Result<String, VfsError> {
+                self.pick().0.readlink(node)
+            }
+            fn statfs(&self) -> StatFs {
+                self.pick().0.statfs()
+            }
+            fn dir_version(&self, _dir: NodeId) -> Option<u64> {
+                Some(self.pick().1)
+            }
+            fn generation_view(&self) -> Option<Arc<dyn Vfs>> {
+                let (inner, ver) = self.pick();
+                Some(Arc::new(PinnedGenView {
+                    inner,
+                    ver,
+                    shared_gen: Arc::clone(&self.current),
+                    switched: std::sync::atomic::AtomicBool::new(false),
+                }))
+            }
+        }
+
+        let mut gen_a = gitmnt_core::testing::MemVfs::new();
+        let mut gen_b = gitmnt_core::testing::MemVfs::new();
+        for i in 0..150 {
+            gen_a.file(gitmnt_core::ROOT, &format!("a{i:04}"), b"x");
+            gen_b.file(gitmnt_core::ROOT, &format!("b{i:04}"), b"x");
+        }
+        let server = NfsServer::with_epoch(
+            Arc::new(TwoGenVfs {
+                gen_a: Arc::new(gen_a),
+                gen_b: Arc::new(gen_b),
+                current: Arc::new(AtomicU64::new(1)),
+            }),
+            42,
+        );
+
+        let read_names = |body: &[u8]| -> (Vec<String>, [u8; 8]) {
+            let mut dec = Decoder::new(body);
+            let verf: [u8; 8] = dec.fixed(8).unwrap().try_into().unwrap();
+            let mut names = Vec::new();
+            while dec.u32().unwrap() == 1 {
+                dec.u64().unwrap();
+                names.push(String::from_utf8(dec.bytes().unwrap().to_vec()).unwrap());
+                decode_bitmap(&mut dec).unwrap();
+                dec.bytes().unwrap();
+            }
+            (names, verf)
+        };
+
+        // First COMPOUND starts on generation 1 and flips to 2 mid-listing.
+        let body1 = run_compound_second_body(&server, OP_READDIR, &readdir_req_body(0, &[0u8; 8]));
+        let (names1, verf1) = read_names(&body1);
+        assert_eq!(verf1, 1u64.to_be_bytes());
+        assert_eq!(names1.len(), 150);
+        assert!(names1.iter().all(|n| n.starts_with('a')), "no S0/S1 mixing");
+
+        // The next COMPOUND sees generation 2 and serves b0000..b0149.
+        let body2 = run_compound_second_body(&server, OP_READDIR, &readdir_req_body(0, &[0u8; 8]));
+        let (names2, verf2) = read_names(&body2);
+        assert_eq!(verf2, 2u64.to_be_bytes());
+        assert_eq!(names2.len(), 150);
+        assert!(names2.iter().all(|n| n.starts_with('b')));
     }
 }
